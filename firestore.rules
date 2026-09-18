@@ -45,6 +45,7 @@ service cloud.firestore {
         && (!('youtubeUrl' in data) || data.youtubeUrl is string)
         && (!('timestamp' in data) || data.timestamp is string)
         && (!('eventId' in data) || data.eventId is string)
+        && (!('creatorDeviceId' in data) || (data.creatorDeviceId is string && data.creatorDeviceId.size() <= 128))
         && (!('voters' in data) || (data.voters is list && data.voters.size() <= 1000));
     }
 
@@ -52,6 +53,7 @@ service cloud.firestore {
     function isValidVote(data) {
       return data.voterId is string && data.voterId == request.auth.uid
         && data.voterName is string && data.voterName.size() >= 1 && data.voterName.size() <= 200
+        && (!('deviceId' in data) || (data.deviceId is string && data.deviceId.size() <= 128))
         && data.createdAt == request.time;
     }
 

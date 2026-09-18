@@ -46,7 +46,10 @@ import {
   Wifi,
   ChevronDown,
   ChevronUp,
-  Edit
+  Edit,
+  Download,
+  ShieldAlert,
+  ShieldCheck
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
@@ -63,6 +66,7 @@ import {
 } from './firebase';
 import { SongRequest, DanceEvent } from './types';
 import { useFirebaseSongs } from './hooks/useFirebaseSongs';
+import { isSongVotedByOtherAccountOnDevice } from './utils/deviceFingerprint';
 
 // Pre-seeded starter events to support historical and new play spaces
 const INITIAL_OFFLINE_EVENTS: DanceEvent[] = [
@@ -252,6 +256,7 @@ export default function App() {
   const [loginError, setLoginError] = useState<string | null>(null);
   const [isLoginAttempting, setIsLoginAttempting] = useState(false);
   const [viewingVotersSong, setViewingVotersSong] = useState<SongRequest | null>(null);
+  const [antiCheatAlert, setAntiCheatAlert] = useState<{ isOpen: boolean; message: string; title?: string } | null>(null);
 
   // Event State details
   const [events, setEvents] = useState<DanceEvent[]>([]);
@@ -666,7 +671,21 @@ export default function App() {
       setShowRoleSelector(true);
       return;
     }
-    await upvoteSong(requestId);
+    try {
+      await upvoteSong(requestId);
+    } catch (err: any) {
+      const errMsg = err?.message || String(err);
+      if (errMsg.includes('MULTI_ACCOUNT_BLOCKED')) {
+        setAntiCheatAlert({
+          isOpen: true,
+          title: 'Multi-Account Vote Restricted',
+          message: errMsg.replace('MULTI_ACCOUNT_BLOCKED: ', '')
+        });
+      } else {
+        console.error('Vote failed:', err);
+        alert(errMsg);
+      }
+    }
   };
 
   // Unvote Action Core
@@ -679,7 +698,12 @@ export default function App() {
       setShowRoleSelector(true);
       return;
     }
-    await unvoteSong(requestId);
+    try {
+      await unvoteSong(requestId);
+    } catch (err: any) {
+      console.error('Unvote failed:', err);
+      alert(err?.message || String(err));
+    }
   };
 
   // Toggle Request Phase (Admins only)
@@ -740,7 +764,17 @@ export default function App() {
       setSuccessNotification(res.status);
       setTimeout(() => setSuccessNotification(null), 5000);
     } catch (err: any) {
-      setFormError(err.message || String(err));
+      const errMsg = err?.message || String(err);
+      if (errMsg.includes('MULTI_ACCOUNT_BLOCKED')) {
+        setAntiCheatAlert({
+          isOpen: true,
+          title: 'Duplicate Request Restricted',
+          message: errMsg.replace('MULTI_ACCOUNT_BLOCKED: ', '')
+        });
+        setFormError('Vote was blocked by Anti-Cheat: This device already voted for this track under another account.');
+      } else {
+        setFormError(errMsg);
+      }
     } finally {
       setIsSubmitting(false);
     }
@@ -834,6 +868,49 @@ export default function App() {
         handleFirestoreError(err, OperationType.WRITE, `songRequests/all`);
       }
     }
+  };
+
+  // Download Ranked Requests Text File Handler (Only In Playlist status)
+  const handleDownloadRankedTextFile = () => {
+    const targetEvent = events.find((e) => e.id === effectiveEventId) || events[0];
+    const eventName = targetEvent ? targetEvent.name : 'Bangkok Random Dance Event';
+    
+    // Only include songs that organizer marked as in playlist status ('approved')
+    const listToExport = rankingSummaryRequests.filter((req) => req.status === 'approved');
+
+    if (listToExport.length === 0) {
+      alert("No songs are currently marked as 'In Playlist' for this event. Please set songs to 'Playlist' status before downloading.");
+      return;
+    }
+
+    const rows = listToExport.map((req) => {
+      const songName = (req.title || 'Untitled').trim();
+      const artist = (req.artist || 'Unknown').trim();
+      const segment = req.dancePart && req.dancePart !== 'none' ? ` (${req.dancePart})` : '';
+
+      let urlStr = '';
+      if (req.youtubeUrl && req.timestamp) {
+        urlStr = ` [${req.youtubeUrl} (${req.timestamp})]`;
+      } else if (req.youtubeUrl) {
+        urlStr = ` [${req.youtubeUrl}]`;
+      } else if (req.timestamp) {
+        urlStr = ` [${req.timestamp}]`;
+      }
+
+      return `${songName} - ${artist}${segment}${urlStr}`;
+    });
+
+    const fileContent = rows.join('\n');
+    const blob = new Blob([fileContent], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    const safeEventName = (eventName || 'event').replace(/[^a-zA-Z0-9_\-\u0E00-\u0E7F]/g, '_');
+    link.href = url;
+    link.download = `${safeEventName}_ranked_requests.txt`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   // Create New Event Action
@@ -2156,6 +2233,7 @@ export default function App() {
                         );
 
                         const isVotingLocked = isRequestPhaseLocked && userRole === 'user';
+                        const deviceConflict = isSongVotedByOtherAccountOnDevice(req.id, currentUser?.uid, req.voters);
                         const voteButton = (
                           <div className="flex-shrink-0 min-w-[70px] text-right z-10">
                             {isVotingLocked ? (
@@ -2183,6 +2261,19 @@ export default function App() {
                                 </span>
                                 <span className="text-[8px] font-black uppercase mt-0.5 block group-hover/voted:hidden text-brand-yellow/70">Voted</span>
                                 <span className="text-[8px] font-black uppercase mt-0.5 hidden group-hover/voted:block text-red-400/80">Unvote</span>
+                              </button>
+                            ) : deviceConflict.hasConflict ? (
+                              <button
+                                onClick={() => handleSongUpvoteAction(req.id)}
+                                className="px-3 py-1.5 rounded-lg bg-slate-950 border border-amber-500/50 hover:border-amber-400 text-amber-400 text-xs transition duration-200 cursor-pointer flex flex-col items-center justify-center min-w-[75px] w-full group/conflict shadow-sm shadow-amber-500/10"
+                                title={`Device Locked: This device has already voted for this track under "${deviceConflict.accountName}". Click to view anti-cheat details.`}
+                                type="button"
+                              >
+                                <span className="flex items-center gap-1 font-black">
+                                  <ShieldAlert className="w-3.5 h-3.5 text-amber-400 group-hover/conflict:scale-110 transition" />
+                                  <span>{req.votesCount}</span>
+                                </span>
+                                <span className="text-[7.5px] font-black uppercase mt-0.5 text-amber-400/90 tracking-tight">Device Locked</span>
                               </button>
                             ) : (
                               <button
@@ -2604,27 +2695,47 @@ export default function App() {
 
               {/* DJ LIVE METRICS DATABASE BOARD */}
               <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-4">
-                {/* Header Row with Title and Repositioned Search Bar */}
+                {/* Header Row with Title, Export Button and Search Bar */}
                 <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-3 border-b border-slate-850">
                   <div className="space-y-1">
-                    <h4 className="text-xs font-black uppercase tracking-wider text-brand-yellow">
-                      Complete Track Backlog & Organizer Tools
-                    </h4>
+                    <div className="flex items-center gap-2">
+                      <h4 className="text-xs font-black uppercase tracking-wider text-brand-yellow">
+                        Complete Track Backlog & Organizer Tools
+                      </h4>
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9px] font-bold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20" title="Device Fingerprinting + Multi-Account Anti-Cheat Lock Active">
+                        <ShieldCheck className="w-3 h-3 text-emerald-400" />
+                        <span>Anti-Cheat Active</span>
+                      </span>
+                    </div>
                     <p className="text-[11px] text-slate-400">
                       Total list includes <span className="text-slate-200 font-bold">{requests.length}</span> choreographic suggestions.
                     </p>
                   </div>
 
-                  {/* High Prominence Search Bar */}
-                  <div className="relative w-full md:w-80">
-                    <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-brand-yellow/60" />
-                    <input
-                      type="text"
-                      value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder="Search title, artist, dancer group..."
-                      className="w-full bg-slate-950 border border-slate-805 rounded-xl pl-9 pr-3 py-1.5 text-xs text-white placeholder-slate-500 transition outline-none focus:border-brand-yellow/50 focus:ring-1 focus:ring-brand-yellow/30"
-                    />
+                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 w-full md:w-auto">
+                    {/* Download Ranked Text File Button */}
+                    <button
+                      type="button"
+                      onClick={handleDownloadRankedTextFile}
+                      className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-950 hover:bg-slate-800 active:bg-slate-900 border border-slate-800 hover:border-brand-yellow/50 text-brand-yellow hover:text-white text-xs font-bold transition shadow-sm cursor-pointer whitespace-nowrap"
+                      title="Download ranked songs in Playlist status as text file (.txt)"
+                      id="download-ranked-requests-btn"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Download .TXT (Ranked)</span>
+                    </button>
+
+                    {/* High Prominence Search Bar */}
+                    <div className="relative w-full sm:w-64 md:w-72">
+                      <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-brand-yellow/60" />
+                      <input
+                        type="text"
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                        placeholder="Search title, artist, dancer group..."
+                        className="w-full bg-slate-950 border border-slate-805 rounded-xl pl-9 pr-3 py-1.5 text-xs text-white placeholder-slate-500 transition outline-none focus:border-brand-yellow/50 focus:ring-1 focus:ring-brand-yellow/30"
+                      />
+                    </div>
                   </div>
                 </div>
 
@@ -4468,10 +4579,17 @@ export default function App() {
                               </p>
                             )}
                           </div>
-                          <span className="text-[8px] font-medium text-slate-500 bg-slate-900 border border-slate-800 px-1 py-0.5 rounded flex items-center gap-0.5">
-                            <span className="h-1 w-1 rounded-full bg-emerald-400" />
-                            <span>Signed</span>
-                          </span>
+                          <div className="flex flex-col items-end gap-0.5 flex-shrink-0">
+                            <span className="text-[8px] font-medium text-slate-500 bg-slate-900 border border-slate-800 px-1.5 py-0.5 rounded flex items-center gap-1">
+                              <span className="h-1 w-1 rounded-full bg-emerald-400" />
+                              <span>Signed</span>
+                            </span>
+                            {voter.deviceId && (
+                              <span className="text-[7.5px] font-mono text-emerald-400/80 bg-emerald-950/40 px-1.5 py-0.5 rounded border border-emerald-500/20" title={`Verified Unique Device Fingerprint: ${voter.deviceId}`}>
+                                🔒 Dev: {voter.deviceId.slice(0, 8)}
+                              </span>
+                            )}
+                          </div>
                         </div>
                       ))}
                     </div>
@@ -4635,6 +4753,72 @@ export default function App() {
                   </button>
                 </div>
               </form>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* ANTI-CHEAT MULTI-ACCOUNT PROTECTION MODAL */}
+      <AnimatePresence>
+        {antiCheatAlert && antiCheatAlert.isOpen && (
+          <div className="fixed inset-0 bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-4 z-50">
+            <motion.div
+              initial={{ scale: 0.95, opacity: 0, y: 8 }}
+              animate={{ scale: 1, opacity: 1, y: 0 }}
+              exit={{ scale: 0.95, opacity: 0, y: 8 }}
+              className="bg-slate-900 border-2 border-amber-500 max-w-md w-full rounded-3xl overflow-hidden shadow-2xl relative"
+            >
+              <div className="h-1.5 w-full bg-gradient-to-r from-amber-500 via-rose-500 to-amber-500" />
+              
+              <div className="p-6 space-y-4 text-left">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <div className="p-2 rounded-xl bg-amber-500/15 text-amber-400 border border-amber-500/30 flex-shrink-0">
+                      <ShieldAlert className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <span className="text-[9px] font-black uppercase text-amber-400 tracking-widest block">
+                        Anti-Cheat Protection
+                      </span>
+                      <h3 className="font-extrabold text-white text-sm sm:text-base leading-snug">
+                        {antiCheatAlert.title || 'Multi-Account Vote Restricted'}
+                      </h3>
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => setAntiCheatAlert(null)}
+                    className="p-1 hover:bg-slate-800 rounded-full transition cursor-pointer text-slate-400 hover:text-white"
+                    type="button"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="bg-slate-950/70 border border-slate-800/80 rounded-2xl p-4 text-xs text-slate-300 leading-relaxed space-y-2.5">
+                  <p className="font-medium text-slate-200">
+                    {antiCheatAlert.message}
+                  </p>
+                  <div className="pt-2 border-t border-slate-850 text-[11px] text-slate-400 space-y-1">
+                    <p className="flex items-center gap-1.5 text-amber-300/90 font-bold">
+                      <ShieldCheck className="w-3.5 h-3.5 flex-shrink-0" />
+                      <span>Fair Play & Community Integrity</span>
+                    </p>
+                    <p>
+                      To ensure an authentic, fair ranking for all dancers, each physical device (phone/computer) is limited to 1 vote per track. Switching Google accounts on the same device does not grant extra votes.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="pt-2 flex items-center justify-end">
+                  <button
+                    type="button"
+                    onClick={() => setAntiCheatAlert(null)}
+                    className="px-5 py-2.5 bg-amber-500 hover:bg-amber-400 active:scale-95 text-slate-950 font-black text-xs uppercase rounded-xl transition cursor-pointer shadow-md shadow-amber-500/20"
+                  >
+                    Understood / รับทราบ
+                  </button>
+                </div>
+              </div>
             </motion.div>
           </div>
         )}

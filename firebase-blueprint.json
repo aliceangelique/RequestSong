@@ -23,9 +23,10 @@
         "youtubeUrl": { "type": "string", "description": "An optional Youtube reference video URL" },
         "timestamp": { "type": "string", "description": "Requested section timestamp bounds" },
         "eventId": { "type": "string", "description": "The event ID this request belongs to" },
+        "creatorDeviceId": { "type": "string", "description": "Unique device fingerprint token of the requester" },
         "voters": {
           "type": "array",
-          "description": "An array of maps representing details of users who upvoted"
+          "description": "An array of maps representing details of users who upvoted with their device IDs"
         }
       },
       "required": ["id", "title", "artist", "creatorId", "creatorName", "creatorEmail", "createdAt", "updatedAt", "status", "votesCount"]
@@ -37,6 +38,7 @@
       "properties": {
         "voterId": { "type": "string", "description": "The Firebase Auth UID of the user who voted" },
         "voterName": { "type": "string", "description": "The display name of the user who voted" },
+        "deviceId": { "type": "string", "description": "Unique device fingerprint token to enforce one-vote-per-device rules" },
         "createdAt": { "type": "string", "format": "date-time", "description": "Timestamp when the vote was cast" }
       },
       "required": ["voterId", "voterName", "createdAt"]

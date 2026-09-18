@@ -13,6 +13,12 @@ import {
 } from 'firebase/firestore';
 import { db, isFirebaseConfigured, handleFirestoreError, OperationType } from '../firebase';
 import { SongRequest } from '../types';
+import {
+  getDeviceId,
+  checkDeviceAlreadyVoted,
+  recordDeviceVote,
+  removeDeviceVote
+} from '../utils/deviceFingerprint';
 
 interface UseFirebaseSongsProps {
   currentUser: {
@@ -101,11 +107,22 @@ export function useFirebaseSongs({ currentUser, effectiveEventId }: UseFirebaseS
     );
   }, [requests, effectiveEventId]);
 
-  // 2. 100% Online Voting (Direct batch operations to Firestore / 0% local manual state manipulation)
+  // 2. 100% Online Voting (Direct batch operations to Firestore with Device Fingerprint Anti-Cheat)
   const upvoteSong = useCallback(async (requestId: string) => {
     if (!currentUser) throw new Error('Please login to vote.');
     if (!db) throw new Error('Database connection is not available.');
 
+    const targetSong = requests.find((r) => r.id === requestId);
+    if (!targetSong) throw new Error('Track not found in current event backlog.');
+
+    // Anti-Multi-Account Device Check:
+    // If this physical device has already voted for this song under ANY other account, reject the vote!
+    const antiCheatCheck = checkDeviceAlreadyVoted(requestId, currentUser.uid, targetSong.voters);
+    if (antiCheatCheck.isBlocked) {
+      throw new Error(`MULTI_ACCOUNT_BLOCKED: ${antiCheatCheck.reason}`);
+    }
+
+    const deviceId = getDeviceId();
     const batch = writeBatch(db);
     const songRef = doc(db, 'songRequests', requestId);
     const voteRef = doc(db, 'songRequests', requestId, 'votes', currentUser.uid);
@@ -113,6 +130,7 @@ export function useFirebaseSongs({ currentUser, effectiveEventId }: UseFirebaseS
     batch.set(voteRef, {
       voterId: currentUser.uid,
       voterName: currentUser.displayName,
+      deviceId,
       createdAt: serverTimestamp()
     });
 
@@ -122,21 +140,26 @@ export function useFirebaseSongs({ currentUser, effectiveEventId }: UseFirebaseS
       voters: arrayUnion({
         uid: currentUser.uid,
         displayName: currentUser.displayName,
-        email: currentUser.email || ''
+        email: currentUser.email || '',
+        deviceId
       })
     });
 
     try {
       await batch.commit();
+      recordDeviceVote(requestId, currentUser.uid, currentUser.displayName);
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `songRequests/${requestId}/vote`);
     }
-  }, [currentUser]);
+  }, [currentUser, requests]);
 
   // Retract voting
   const unvoteSong = useCallback(async (requestId: string) => {
     if (!currentUser) throw new Error('Please login to retract your vote.');
     if (!db) throw new Error('Database connection is not available.');
+
+    const targetSong = requests.find((r) => r.id === requestId);
+    const existingVoter = targetSong?.voters?.find((v) => v.uid === currentUser.uid);
 
     const batch = writeBatch(db);
     const songRef = doc(db, 'songRequests', requestId);
@@ -144,24 +167,28 @@ export function useFirebaseSongs({ currentUser, effectiveEventId }: UseFirebaseS
 
     batch.delete(voteRef);
 
-    batch.update(songRef, {
-      votesCount: increment(-1),
-      updatedAt: serverTimestamp(),
-      voters: arrayRemove({
-        uid: currentUser.uid,
-        displayName: currentUser.displayName,
-        email: currentUser.email || ''
-      })
-    });
+    if (existingVoter) {
+      batch.update(songRef, {
+        votesCount: increment(-1),
+        updatedAt: serverTimestamp(),
+        voters: arrayRemove(existingVoter)
+      });
+    } else {
+      batch.update(songRef, {
+        votesCount: increment(-1),
+        updatedAt: serverTimestamp()
+      });
+    }
 
     try {
       await batch.commit();
+      removeDeviceVote(requestId, currentUser.uid);
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `songRequests/${requestId}/unvote`);
     }
-  }, [currentUser]);
+  }, [currentUser, requests]);
 
-  // 3. 100% Online Request Submission (Saves immediately to Firebase with eventId / 0% offline queue)
+  // 3. 100% Online Request Submission (Saves immediately to Firebase with eventId & Device ID)
   const submitSongRequest = useCallback(async (
     title: string,
     artist: string,
@@ -188,10 +215,15 @@ export function useFirebaseSongs({ currentUser, effectiveEventId }: UseFirebaseS
     // Auto-upvote if it exists as duplicate
     const duplicate = checkDuplicateSong(trimmedTitle, trimmedArtist);
     if (duplicate) {
+      const antiCheatCheck = checkDeviceAlreadyVoted(duplicate.id, currentUser.uid, duplicate.voters);
+      if (antiCheatCheck.isBlocked) {
+        throw new Error(`MULTI_ACCOUNT_BLOCKED: ${antiCheatCheck.reason}`);
+      }
       await upvoteSong(duplicate.id);
       return { status: 'autovoted' };
     }
 
+    const deviceId = getDeviceId();
     const requestId = `req_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     const batch = writeBatch(db);
     const songRef = doc(db, 'songRequests', requestId);
@@ -204,6 +236,7 @@ export function useFirebaseSongs({ currentUser, effectiveEventId }: UseFirebaseS
       creatorId: currentUser.uid,
       creatorName: currentUser.displayName,
       creatorEmail: currentUser.email || '',
+      creatorDeviceId: deviceId,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
       status: 'pending',
@@ -212,7 +245,8 @@ export function useFirebaseSongs({ currentUser, effectiveEventId }: UseFirebaseS
       voters: [{
         uid: currentUser.uid,
         displayName: currentUser.displayName,
-        email: currentUser.email || ''
+        email: currentUser.email || '',
+        deviceId
       }]
     };
 
@@ -230,11 +264,13 @@ export function useFirebaseSongs({ currentUser, effectiveEventId }: UseFirebaseS
     batch.set(voteRef, {
       voterId: currentUser.uid,
       voterName: currentUser.displayName,
+      deviceId,
       createdAt: serverTimestamp()
     });
 
     try {
       await batch.commit();
+      recordDeviceVote(requestId, currentUser.uid, currentUser.displayName);
       return { status: 'created' };
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, `songRequests/${requestId}`);

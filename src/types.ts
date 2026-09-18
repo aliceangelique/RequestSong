@@ -7,6 +7,13 @@ export interface DanceEvent {
   instagramUrl?: string;
 }
 
+export interface VoterInfo {
+  uid: string;
+  displayName: string;
+  email?: string;
+  deviceId?: string;
+}
+
 export interface SongRequest {
   id: string;
   title: string;
@@ -14,6 +21,7 @@ export interface SongRequest {
   creatorId: string;
   creatorName: string;
   creatorEmail: string;
+  creatorDeviceId?: string;
   createdAt: any; // Firestore Timestamp or number (epoch)
   updatedAt: any; // Firestore Timestamp or number (epoch)
   status: 'pending' | 'approved' | 'rejected' | 'played';
@@ -22,11 +30,12 @@ export interface SongRequest {
   youtubeUrl?: string;
   timestamp?: string;
   eventId?: string; // Links song requests to a specific event
-  voters?: { uid: string; displayName: string; email?: string }[];
+  voters?: VoterInfo[];
 }
 
 export interface Vote {
   voterId: string;
   voterName: string;
+  deviceId?: string;
   createdAt: any; // Firestore Timestamp or number (epoch)
 }
