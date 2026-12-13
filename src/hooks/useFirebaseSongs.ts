@@ -66,6 +66,8 @@ function mapDocToSongRequest(id: string, data: Record<string, any>): SongRequest
     youtubeUrl: data.youtubeUrl || undefined,
     timestamp: data.timestamp || undefined,
     eventId: data.eventId || '',
+    voterUids: data.voterUids || [],
+    voterDevices: data.voterDevices || [],
     voters: data.voters || []
   };
 }
@@ -83,7 +85,7 @@ function readCachedSongs(eventId: string): SongRequest[] {
     const raw = localStorage.getItem(`rpd_cached_songs_${eventId}`);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    return Array.isArray(parsed) ? parsed.filter((s) => s.status !== 'deleted') : [];
   } catch {
     return [];
   }
@@ -91,7 +93,10 @@ function readCachedSongs(eventId: string): SongRequest[] {
 
 function writeCachedSongs(eventId: string, list: SongRequest[]): void {
   try {
-    localStorage.setItem(`rpd_cached_songs_${eventId}`, JSON.stringify(list));
+    localStorage.setItem(
+      `rpd_cached_songs_${eventId}`,
+      JSON.stringify(list.filter((s) => s.status !== 'deleted'))
+    );
   } catch {
     // Ignore quota exceeded in localStorage
   }
@@ -106,6 +111,7 @@ export function useFirebaseSongs({
   const [requests, setRequests] = useState<SongRequest[]>(() =>
     effectiveEventId ? readCachedSongs(effectiveEventId) : []
   );
+  const [trashedSongs, setTrashedSongs] = useState<SongRequest[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
@@ -119,10 +125,14 @@ export function useFirebaseSongs({
   const activeEventRef = useRef<string>(effectiveEventId);
   activeEventRef.current = effectiveEventId;
 
-  // Derived state to quickly check which songs current user has voted on
+  // Derived state checking BOTH slim voterUids and legacy voters array
   const votedSongIds = currentUser
     ? requests
-        .filter((r) => r.voters && r.voters.some((v) => v.uid === currentUser.uid))
+        .filter(
+          (r) =>
+            (r.voterUids && r.voterUids.includes(currentUser.uid)) ||
+            (r.voters && r.voters.some((v) => v.uid === currentUser.uid))
+        )
         .map((r) => r.id)
     : [];
 
@@ -169,25 +179,34 @@ export function useFirebaseSongs({
         inFlightEventFetches.set(targetEventId, promise);
       }
 
-      const list = await promise;
+      const allDocs = await promise;
       inFlightEventFetches.delete(targetEventId);
 
       // Ignore stale resolution if user switched events mid-flight
       if (activeEventRef.current !== targetEventId) return;
 
       let maxUpdated = 0;
-      list.forEach((item) => {
+      const activeList: SongRequest[] = [];
+      const deletedList: SongRequest[] = [];
+
+      allDocs.forEach((item) => {
         const ms = getDocMillis(item.updatedAt);
         if (ms > maxUpdated) maxUpdated = ms;
+        if (item.status === 'deleted') {
+          deletedList.push(item);
+        } else {
+          activeList.push(item);
+        }
       });
-      // Subtract 2s safety buffer for minor server/client clock variance
+
       lastSyncMsRef.current = maxUpdated > 0 ? maxUpdated : Date.now() - 2000;
       hasLoadedInitialRef.current = true;
 
       const now = Date.now();
       lastSyncedAtRef.current = now;
-      setRequests(list);
-      writeCachedSongs(targetEventId, list);
+      setRequests(activeList);
+      setTrashedSongs(deletedList);
+      writeCachedSongs(targetEventId, activeList);
       setLastSyncedAt(now);
       setError(null);
       setLoading(false);
@@ -200,7 +219,7 @@ export function useFirebaseSongs({
     }
   }, []);
 
-  // Helper: Delta Sync (only fetches docs updated since lastSyncMsRef, requires no composite index!)
+  // Helper: Delta Sync (fetches only docs updated since lastSyncMsRef, including soft-deleted tombstones)
   const runDeltaSync = useCallback(async (targetEventId: string) => {
     if (!isFirebaseConfigured || !db || !hasLoadedInitialRef.current) return;
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
@@ -237,10 +256,29 @@ export function useFirebaseSongs({
         setRequests((prev) => {
           const map = new Map<string, SongRequest>();
           prev.forEach((item) => map.set(item.id, item));
-          changedForEvent.forEach((updated) => map.set(updated.id, updated));
+          changedForEvent.forEach((updated) => {
+            if (updated.status === 'deleted') {
+              map.delete(updated.id);
+            } else {
+              map.set(updated.id, updated);
+            }
+          });
           const merged = Array.from(map.values());
           writeCachedSongs(targetEventId, merged);
           return merged;
+        });
+
+        setTrashedSongs((prev) => {
+          const map = new Map<string, SongRequest>();
+          prev.forEach((item) => map.set(item.id, item));
+          changedForEvent.forEach((updated) => {
+            if (updated.status === 'deleted') {
+              map.set(updated.id, updated);
+            } else {
+              map.delete(updated.id);
+            }
+          });
+          return Array.from(map.values());
         });
       }
 
@@ -283,7 +321,7 @@ export function useFirebaseSongs({
     hasLoadedInitialRef.current = false;
     lastSyncMsRef.current = 0;
 
-    // ORGANIZER MODE: Real-time onSnapshot (only 1-2 admin devices, needs instant updates & deletions)
+    // ORGANIZER MODE: Real-time onSnapshot (only 1-2 admin devices)
     if (isRealtimeMode) {
       setLoading(true);
       const requestsRef = collection(db, 'songRequests');
@@ -296,15 +334,22 @@ export function useFirebaseSongs({
       const unsubscribe = onSnapshot(
         q,
         (snapshot) => {
-          const list: SongRequest[] = [];
+          const activeList: SongRequest[] = [];
+          const deletedList: SongRequest[] = [];
           snapshot.forEach((docSnap) => {
-            list.push(mapDocToSongRequest(docSnap.id, docSnap.data()));
+            const mapped = mapDocToSongRequest(docSnap.id, docSnap.data());
+            if (mapped.status === 'deleted') {
+              deletedList.push(mapped);
+            } else {
+              activeList.push(mapped);
+            }
           });
 
           const now = Date.now();
           lastSyncedAtRef.current = now;
-          setRequests(list);
-          writeCachedSongs(effectiveEventId, list);
+          setRequests(activeList);
+          setTrashedSongs(deletedList);
+          writeCachedSongs(effectiveEventId, activeList);
           setLastSyncedAt(now);
           setError(null);
           setLoading(false);
@@ -347,7 +392,29 @@ export function useFirebaseSongs({
     };
   }, [eventsReady, effectiveEventId, isRealtimeMode, fetchInitialSongsForEvent, runDeltaSync]);
 
-  // Duplicate check based on currently loaded requests
+  // On-demand subcollection voter loader for Organizer inspection modal / By-Voter view
+  const fetchSongVoters = useCallback(async (songId: string): Promise<VoterInfo[]> => {
+    if (!db || !isFirebaseConfigured) return [];
+    try {
+      const votesRef = collection(db, 'songRequests', songId, 'votes');
+      const snap = await getDocs(query(votesRef, limit(250)));
+      const voters: VoterInfo[] = [];
+      snap.forEach((d) => {
+        const data = d.data();
+        voters.push({
+          uid: data.voterId || d.id,
+          displayName: data.voterName || 'Anonymous Dancer',
+          deviceId: data.deviceId || undefined
+        });
+      });
+      return voters;
+    } catch (err) {
+      logFirestoreError(err, OperationType.LIST, `songRequests/${songId}/votes`);
+      return [];
+    }
+  }, []);
+
+  // Duplicate check based on currently loaded active requests
   const checkDuplicateSong = useCallback(
     (title: string, artist: string) => {
       const cleanTitle = title.trim().toLowerCase();
@@ -358,13 +425,14 @@ export function useFirebaseSongs({
           r.eventId === effectiveEventId &&
           r.title.toLowerCase() === cleanTitle &&
           r.artist.toLowerCase() === cleanArtist &&
-          r.status !== 'rejected'
+          r.status !== 'rejected' &&
+          r.status !== 'deleted'
       );
     },
     [requests, effectiveEventId]
   );
 
-  // 2. Voting with Device Fingerprint Anti-Cheat + Optimistic State Update
+  // 2. Voting with Device Fingerprint Anti-Cheat + Slim Voter Arrays + Optimistic State Update
   const upvoteSong = useCallback(
     async (requestId: string) => {
       if (!currentUser) throw new Error('Please login to vote.');
@@ -373,23 +441,24 @@ export function useFirebaseSongs({
       const targetSong = requests.find((r) => r.id === requestId);
       if (!targetSong) throw new Error('Track not found in current event backlog.');
 
-      // Anti-Multi-Account Device Check
-      const antiCheatCheck = checkDeviceAlreadyVoted(requestId, currentUser.uid, targetSong.voters);
+      // Anti-Multi-Account Device Check (works across slim arrays, legacy maps, and local ledger)
+      const antiCheatCheck = checkDeviceAlreadyVoted(
+        requestId,
+        currentUser.uid,
+        targetSong.voters,
+        targetSong.voterUids,
+        targetSong.voterDevices
+      );
       if (antiCheatCheck.isBlocked) {
         throw new Error(`MULTI_ACCOUNT_BLOCKED: ${antiCheatCheck.reason}`);
       }
 
       const deviceId = getDeviceId();
-      const voterEntry: VoterInfo = {
-        uid: currentUser.uid,
-        displayName: currentUser.displayName,
-        deviceId
-      };
-
       const batch = writeBatch(db);
       const songRef = doc(db, 'songRequests', requestId);
       const voteRef = doc(db, 'songRequests', requestId, 'votes', currentUser.uid);
 
+      // Detailed voter metadata lives in /votes subcollection (not downloaded by Dancers!)
       batch.set(voteRef, {
         voterId: currentUser.uid,
         voterName: currentUser.displayName,
@@ -397,10 +466,12 @@ export function useFirebaseSongs({
         createdAt: serverTimestamp()
       });
 
+      // Keep parent songRequests document ultra-slim (~46 bytes per vote instead of ~215 bytes!)
       batch.update(songRef, {
         votesCount: increment(1),
         updatedAt: serverTimestamp(),
-        voters: arrayUnion(voterEntry)
+        voterUids: arrayUnion(currentUser.uid),
+        voterDevices: arrayUnion(deviceId)
       });
 
       try {
@@ -411,13 +482,14 @@ export function useFirebaseSongs({
         setRequests((prev) => {
           const next = prev.map((r) => {
             if (r.id !== requestId) return r;
-            const currentVoters = r.voters || [];
-            const alreadyInList = currentVoters.some((v) => v.uid === currentUser.uid);
+            const currentUids = r.voterUids || [];
+            const currentDevices = r.voterDevices || [];
             return {
               ...r,
               votesCount: (r.votesCount || 0) + 1,
               updatedAt: { seconds: Math.floor(Date.now() / 1000) },
-              voters: alreadyInList ? currentVoters : [...currentVoters, voterEntry]
+              voterUids: currentUids.includes(currentUser.uid) ? currentUids : [...currentUids, currentUser.uid],
+              voterDevices: currentDevices.includes(deviceId) ? currentDevices : [...currentDevices, deviceId]
             };
           });
           writeCachedSongs(effectiveEventId, next);
@@ -438,6 +510,10 @@ export function useFirebaseSongs({
 
       const targetSong = requests.find((r) => r.id === requestId);
       const existingVoter = targetSong?.voters?.find((v) => v.uid === currentUser.uid);
+      const currentDeviceId = getDeviceId();
+      const deviceIdsToRemove = Array.from(
+        new Set([currentDeviceId, existingVoter?.deviceId].filter((d): d is string => Boolean(d)))
+      );
 
       const batch = writeBatch(db);
       const songRef = doc(db, 'songRequests', requestId);
@@ -445,18 +521,22 @@ export function useFirebaseSongs({
 
       batch.delete(voteRef);
 
-      if (existingVoter) {
-        batch.update(songRef, {
-          votesCount: increment(-1),
-          updatedAt: serverTimestamp(),
-          voters: arrayRemove(existingVoter)
-        });
-      } else {
-        batch.update(songRef, {
-          votesCount: increment(-1),
-          updatedAt: serverTimestamp()
-        });
+      const updatePayload: Record<string, any> = {
+        votesCount: increment(-1),
+        updatedAt: serverTimestamp(),
+        voterUids: arrayRemove(currentUser.uid)
+      };
+
+      if (deviceIdsToRemove.length > 0) {
+        updatePayload.voterDevices = arrayRemove(...deviceIdsToRemove);
       }
+
+      // Clean up legacy voters map entry if present
+      if (existingVoter) {
+        updatePayload.voters = arrayRemove(existingVoter);
+      }
+
+      batch.update(songRef, updatePayload);
 
       try {
         await batch.commit();
@@ -470,6 +550,8 @@ export function useFirebaseSongs({
               ...r,
               votesCount: Math.max(0, (r.votesCount || 1) - 1),
               updatedAt: { seconds: Math.floor(Date.now() / 1000) },
+              voterUids: (r.voterUids || []).filter((uid) => uid !== currentUser.uid),
+              voterDevices: (r.voterDevices || []).filter((d) => !deviceIdsToRemove.includes(d)),
               voters: (r.voters || []).filter((v) => v.uid !== currentUser.uid)
             };
           });
@@ -483,7 +565,7 @@ export function useFirebaseSongs({
     [currentUser, requests, effectiveEventId]
   );
 
-  // 3. Request Submission + Optimistic State Update
+  // 3. Request Submission + Slim Voter Arrays + Optimistic State Update
   const submitSongRequest = useCallback(
     async (
       title: string,
@@ -511,7 +593,13 @@ export function useFirebaseSongs({
       // Auto-upvote if it exists as duplicate
       const duplicate = checkDuplicateSong(trimmedTitle, trimmedArtist);
       if (duplicate) {
-        const antiCheatCheck = checkDeviceAlreadyVoted(duplicate.id, currentUser.uid, duplicate.voters);
+        const antiCheatCheck = checkDeviceAlreadyVoted(
+          duplicate.id,
+          currentUser.uid,
+          duplicate.voters,
+          duplicate.voterUids,
+          duplicate.voterDevices
+        );
         if (antiCheatCheck.isBlocked) {
           throw new Error(`MULTI_ACCOUNT_BLOCKED: ${antiCheatCheck.reason}`);
         }
@@ -524,12 +612,6 @@ export function useFirebaseSongs({
       const batch = writeBatch(db);
       const songRef = doc(db, 'songRequests', requestId);
       const voteRef = doc(db, 'songRequests', requestId, 'votes', currentUser.uid);
-
-      const voterEntry: VoterInfo = {
-        uid: currentUser.uid,
-        displayName: currentUser.displayName,
-        deviceId
-      };
 
       const freshRequest: Record<string, any> = {
         id: requestId,
@@ -544,7 +626,8 @@ export function useFirebaseSongs({
         status: 'pending',
         votesCount: 1,
         eventId: effectiveEventId,
-        voters: [voterEntry]
+        voterUids: [currentUser.uid],
+        voterDevices: [deviceId]
       };
 
       if (dancePart && dancePart !== 'none') {
@@ -582,7 +665,8 @@ export function useFirebaseSongs({
           status: 'pending',
           votesCount: 1,
           eventId: effectiveEventId,
-          voters: [voterEntry],
+          voterUids: [currentUser.uid],
+          voterDevices: [deviceId],
           ...(dancePart && dancePart !== 'none' ? { dancePart } : {}),
           ...(trimmedYoutube ? { youtubeUrl: trimmedYoutube } : {}),
           ...(trimmedTimestamp ? { timestamp: trimmedTimestamp } : {})
@@ -605,6 +689,7 @@ export function useFirebaseSongs({
 
   return {
     requests,
+    trashedSongs,
     loading,
     isRefreshing,
     error,
@@ -612,6 +697,7 @@ export function useFirebaseSongs({
     lastSyncedAt,
     refreshCooldown,
     refreshSongs,
+    fetchSongVoters,
     upvoteSong,
     unvoteSong,
     submitSongRequest,

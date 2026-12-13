@@ -24,12 +24,14 @@ export interface SongRequest {
   creatorDeviceId?: string;
   createdAt: any; // Firestore Timestamp or number (epoch)
   updatedAt: any; // Firestore Timestamp or number (epoch)
-  status: 'pending' | 'approved' | 'rejected' | 'played';
+  status: 'pending' | 'approved' | 'rejected' | 'played' | 'deleted';
   votesCount: number;
   dancePart?: 'Hook 1' | 'Hook 2' | 'Breakdance' | 'none';
   youtubeUrl?: string;
   timestamp?: string;
   eventId?: string; // Links song requests to a specific event
+  voterUids?: string[];
+  voterDevices?: string[];
   voters?: VoterInfo[];
 }
 

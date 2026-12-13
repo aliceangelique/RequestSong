@@ -15,7 +15,7 @@
         "updatedAt": { "type": "string", "format": "date-time", "description": "Timestamp when the request was last updated" },
         "status": {
           "type": "string",
-          "enum": ["pending", "approved", "rejected", "played"],
+          "enum": ["pending", "approved", "rejected", "played", "deleted"],
           "description": "The verification/operation status of the song request"
         },
         "votesCount": { "type": "integer", "description": "The total number of upvotes for this song request" },
@@ -24,9 +24,17 @@
         "timestamp": { "type": "string", "description": "Requested section timestamp bounds" },
         "eventId": { "type": "string", "description": "The event ID this request belongs to" },
         "creatorDeviceId": { "type": "string", "description": "Unique device fingerprint token of the requester" },
+        "voterUids": {
+          "type": "array",
+          "description": "Compact list of authenticated user UIDs who upvoted this song"
+        },
+        "voterDevices": {
+          "type": "array",
+          "description": "Compact list of device fingerprint tokens that voted on this song"
+        },
         "voters": {
           "type": "array",
-          "description": "An array of maps representing details of users who upvoted with their device IDs"
+          "description": "Legacy array of voter maps (detailed voter info is stored in the /votes subcollection)"
         }
       },
       "required": ["id", "title", "artist", "creatorId", "creatorName", "creatorEmail", "createdAt", "updatedAt", "status", "votesCount"]

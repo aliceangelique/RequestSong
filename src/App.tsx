@@ -63,13 +63,12 @@ import {
   signInWithGoogle,
   signInWithGoogleRedirect,
   getGoogleRedirectResult,
-  signInGuest,
   handleSignOut,
   handleFirestoreError,
   logFirestoreError,
   OperationType
 } from './firebase';
-import { SongRequest, DanceEvent } from './types';
+import { SongRequest, DanceEvent, VoterInfo } from './types';
 import { useFirebaseSongs } from './hooks/useFirebaseSongs';
 import { isSongVotedByOtherAccountOnDevice } from './utils/deviceFingerprint';
 
@@ -247,6 +246,9 @@ const isEventPast = (ev: DanceEvent) => {
   return false;
 };
 
+// Deduplicate initial settings/events fetch across React StrictMode double-mounts
+let inFlightBootstrapPromise: Promise<[PromiseSettledResult<any>, PromiseSettledResult<any>]> | null = null;
+
 export default function App() {
   // Authentication states
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
@@ -261,6 +263,11 @@ export default function App() {
   const [loginError, setLoginError] = useState<string | null>(null);
   const [isLoginAttempting, setIsLoginAttempting] = useState(false);
   const [viewingVotersSong, setViewingVotersSong] = useState<SongRequest | null>(null);
+  const [songVotersCache, setSongVotersCache] = useState<Record<string, VoterInfo[]>>({});
+  const [loadingModalVoters, setLoadingModalVoters] = useState(false);
+  const [loadingVoterTab, setLoadingVoterTab] = useState(false);
+  const [showTrashPanel, setShowTrashPanel] = useState(false);
+  const [isPurgingTrash, setIsPurgingTrash] = useState(false);
   const [antiCheatAlert, setAntiCheatAlert] = useState<{ isOpen: boolean; message: string; title?: string } | null>(null);
 
   // Event State details
@@ -400,6 +407,7 @@ export default function App() {
   // Hook for Firebase/offline song requests and upvoting
   const {
     requests,
+    trashedSongs,
     loading,
     isRefreshing,
     error,
@@ -407,6 +415,7 @@ export default function App() {
     lastSyncedAt,
     refreshCooldown,
     refreshSongs,
+    fetchSongVoters,
     upvoteSong,
     unvoteSong,
     submitSongRequest,
@@ -464,20 +473,8 @@ export default function App() {
       });
 
     const unsubscribe = onAuthStateChanged(auth, (usr) => {
-      if (usr) {
-        setFirebaseUser(usr);
-        setAuthLoading(false);
-      } else {
-        // Automatically sign in as an anonymous guest visitor to ensure database connectivity across devices
-        signInGuest()
-          .then((guestUser) => {
-            setFirebaseUser(guestUser);
-          })
-          .catch((err) => {
-            console.error("Failed anonymous guest sign-in:", err);
-            setAuthLoading(false);
-          });
-      }
+      setFirebaseUser(usr || null);
+      setAuthLoading(false);
     });
     return () => unsubscribe();
   }, []);
@@ -529,10 +526,18 @@ export default function App() {
         return;
       }
 
-      const [settingsRes, eventsRes] = await Promise.allSettled([
-        getDoc(doc(db, 'settings', 'activeEvent')),
-        getDocs(query(collection(db, 'danceEvents'), limit(50)))
-      ]);
+      if (!inFlightBootstrapPromise) {
+        inFlightBootstrapPromise = Promise.allSettled([
+          getDoc(doc(db, 'settings', 'activeEvent')),
+          getDocs(query(collection(db, 'danceEvents'), limit(50)))
+        ]).finally(() => {
+          setTimeout(() => {
+            inFlightBootstrapPromise = null;
+          }, 1500);
+        });
+      }
+
+      const [settingsRes, eventsRes] = await inFlightBootstrapPromise;
 
       if (isCancelled) return;
 
@@ -867,40 +872,79 @@ export default function App() {
   };
 
   const handleAdminDeleteSource = async (requestId: string) => {
-    if (!window.confirm("Are you sure you want to permanently delete this request?")) {
+    if (!window.confirm("ย้ายเพลงนี้ไปที่ถังขยะ (Trash) ใช่หรือไม่?\n\nหน้าจอนักเต้นจะซิงค์ลบเพลงนี้อัตโนมัติ และคุณสามารถกู้คืนหรือกดล้างถังขยะถาวรได้ภายหลัง")) {
       return;
     }
 
     if (isFirebaseConfigured && db) {
       try {
         const songRef = doc(db, 'songRequests', requestId);
-        await deleteDoc(songRef);
+        await updateDoc(songRef, {
+          status: 'deleted',
+          updatedAt: serverTimestamp()
+        });
+        if (viewingVotersSong?.id === requestId) {
+          setViewingVotersSong(null);
+        }
       } catch (err) {
-        console.error("Online delete failed.", err);
-        handleFirestoreError(err, OperationType.DELETE, `songRequests/${requestId}`);
+        console.error("Online soft-delete failed.", err);
+        handleFirestoreError(err, OperationType.UPDATE, `songRequests/${requestId}`);
       }
     }
   };
 
-  // Rehearsal Helper: Clear all song requests completely for both user and admin (Pristine 0-list)
-  const handleWipeAllRequests = async () => {
-    if (!window.confirm("🚨 WARNING: Are you sure you want to delete ALL song requests? This will instantly wipe the list on BOTH the Fan Hub and Organizer Board to start a blank-slate rehearsal with 0 tracks!")) {
+  // Permanently Hard Delete all soft-deleted songs in Trash for current event
+  const handlePurgeTrashedSongs = async () => {
+    if (trashedSongs.length === 0) return;
+    if (!window.confirm(`ต้องการลบถาวร (Hard Delete) ${trashedSongs.length} เพลงในถังขยะออกจากฐานข้อมูลใช่หรือไม่? การกระทำนี้ไม่สามารถกู้คืนได้`)) {
       return;
     }
 
-    const idsToDelete = requests.map((r) => r.id);
-
-    // Erase from Firestore concurrently if connected
     if (isFirebaseConfigured && db) {
+      setIsPurgingTrash(true);
       try {
-        await Promise.all(
-          idsToDelete.map(async (id) => {
-            await deleteDoc(doc(db, 'songRequests', id));
-          })
-        );
+        for (let i = 0; i < trashedSongs.length; i += 400) {
+          const chunk = trashedSongs.slice(i, i + 400);
+          const batch = writeBatch(db);
+          chunk.forEach((item) => {
+            batch.delete(doc(db, 'songRequests', item.id));
+          });
+          await batch.commit();
+        }
+        setShowTrashPanel(false);
+      } catch (err) {
+        console.error("Purge trash failed.", err);
+        handleFirestoreError(err, OperationType.DELETE, `songRequests/trash`);
+      } finally {
+        setIsPurgingTrash(false);
+      }
+    }
+  };
+
+  // Rehearsal Helper: Soft-delete all active song requests so Dancer views also clear via Delta Sync
+  const handleWipeAllRequests = async () => {
+    if (!window.confirm("🚨 WARNING: Are you sure you want to clear ALL song requests for this event? They will move to Trash so both the Fan Hub and Organizer Board sync to 0 tracks (you can Purge Trash permanently afterwards).")) {
+      return;
+    }
+
+    const idsToSoftDelete = requests.map((r) => r.id);
+
+    if (isFirebaseConfigured && db && idsToSoftDelete.length > 0) {
+      try {
+        for (let i = 0; i < idsToSoftDelete.length; i += 400) {
+          const chunk = idsToSoftDelete.slice(i, i + 400);
+          const batch = writeBatch(db);
+          chunk.forEach((id) => {
+            batch.update(doc(db, 'songRequests', id), {
+              status: 'deleted',
+              updatedAt: serverTimestamp()
+            });
+          });
+          await batch.commit();
+        }
       } catch (err) {
         console.error("Online wipe failed.", err);
-        handleFirestoreError(err, OperationType.DELETE, `songRequests/all`);
+        handleFirestoreError(err, OperationType.UPDATE, `songRequests/all`);
       }
     }
   };
@@ -911,23 +955,29 @@ export default function App() {
       return;
     }
 
-    const idsToDelete = requests.map((r) => r.id);
+    const seedIds = new Set(INITIAL_OFFLINE_SONGS.map((s) => s.id));
+    const idsToSoftDelete = requests.filter((r) => !seedIds.has(r.id)).map((r) => r.id);
 
-    // Clean and set online to Firestore if connected
     if (isFirebaseConfigured && db) {
       try {
-        // Clear all old requests online first
-        await Promise.all(
-          idsToDelete.map(async (id) => {
-            await deleteDoc(doc(db, 'songRequests', id));
-          })
-        );
+        for (let i = 0; i < idsToSoftDelete.length; i += 400) {
+          const chunk = idsToSoftDelete.slice(i, i + 400);
+          const batch = writeBatch(db);
+          chunk.forEach((id) => {
+            batch.update(doc(db, 'songRequests', id), {
+              status: 'deleted',
+              updatedAt: serverTimestamp()
+            });
+          });
+          await batch.commit();
+        }
 
-        // Upload new seeds online
         await Promise.all(
           INITIAL_OFFLINE_SONGS.map(async (song) => {
             await setDoc(doc(db, 'songRequests', song.id), {
               ...song,
+              voterUids: [],
+              voterDevices: [],
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp()
             });
@@ -1203,14 +1253,16 @@ export default function App() {
       try {
         await deleteDoc(doc(db, 'danceEvents', targetId));
 
-        // Concurrently batch delete Firestore requests scoped to deleted event
-        const requestsToDelete = requests.filter((r) => r.eventId === targetId);
+        // Concurrently batch delete Firestore requests (including trashed) scoped to deleted event
+        const requestsToDelete = [...requests, ...trashedSongs].filter((r) => r.eventId === targetId);
         if (requestsToDelete.length > 0) {
-          const batch = writeBatch(db);
-          requestsToDelete.forEach((r) => {
-            batch.delete(doc(db, 'songRequests', r.id));
-          });
-          await batch.commit();
+          for (let i = 0; i < requestsToDelete.length; i += 400) {
+            const batch = writeBatch(db);
+            requestsToDelete.slice(i, i + 400).forEach((r) => {
+              batch.delete(doc(db, 'songRequests', r.id));
+            });
+            await batch.commit();
+          }
         }
       } catch (err) {
         console.error("Failed syncing deleted event to Firebase.", err);
@@ -1301,7 +1353,109 @@ export default function App() {
     return groups.sort((a, b) => b.songs.length - a.songs.length || a.creatorName.localeCompare(b.creatorName));
   }, [queryFilteredRequests]);
 
-  // Group requests by voter who cast a vote
+  // Merge slim /votes subcollection cache with any legacy embedded voters array
+  const getMergedVotersForSong = (req: SongRequest): VoterInfo[] => {
+    const cached = songVotersCache[req.id] || [];
+    const legacy = req.voters || [];
+    if (cached.length === 0) return legacy;
+    if (legacy.length === 0) return cached;
+
+    const merged = new Map<string, VoterInfo>();
+    legacy.forEach((v) => merged.set(v.uid, v));
+    cached.forEach((v) => {
+      const prev = merged.get(v.uid);
+      merged.set(v.uid, {
+        uid: v.uid,
+        displayName: v.displayName || prev?.displayName || 'Anonymous Dancer',
+        email: v.email || prev?.email,
+        deviceId: v.deviceId || prev?.deviceId
+      });
+    });
+    return Array.from(merged.values());
+  };
+
+  // Load /votes subcollection on-demand ONLY when Organizer opens Voter Modal
+  useEffect(() => {
+    if (!viewingVotersSong || !isFirebaseConfigured || !db) return;
+    let cancelled = false;
+    setLoadingModalVoters(true);
+
+    fetchSongVoters(viewingVotersSong.id)
+      .then((voters) => {
+        if (cancelled) return;
+        if (voters.length > 0 || (viewingVotersSong.voterUids && viewingVotersSong.voterUids.length > 0)) {
+          setSongVotersCache((prev) => ({
+            ...prev,
+            [viewingVotersSong.id]: voters
+          }));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingModalVoters(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [viewingVotersSong?.id, viewingVotersSong?.votesCount, fetchSongVoters]);
+
+  // Load /votes subcollection on-demand ONLY when Organizer opens the "By Voter" tab
+  useEffect(() => {
+    if (!isAdmin || userRole !== 'organizer' || organizerViewMode !== 'voter') return;
+    if (!isFirebaseConfigured || !db) return;
+
+    const songsToFetch = eventSubsetRequests.filter((req) => {
+      const expectedCount = req.voterUids?.length || 0;
+      if (expectedCount === 0) return false;
+      const cached = songVotersCache[req.id];
+      return !cached || cached.length !== expectedCount;
+    });
+
+    if (songsToFetch.length === 0) return;
+
+    let cancelled = false;
+    setLoadingVoterTab(true);
+
+    Promise.all(
+      songsToFetch.map(async (req) => ({
+        id: req.id,
+        voters: await fetchSongVoters(req.id)
+      }))
+    )
+      .then((results) => {
+        if (cancelled) return;
+        setSongVotersCache((prev) => {
+          const next = { ...prev };
+          results.forEach(({ id, voters }) => {
+            next[id] = voters;
+          });
+          return next;
+        });
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingVoterTab(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isAdmin, userRole, organizerViewMode, eventSubsetRequests, songVotersCache, fetchSongVoters]);
+
+  // Zero-read unique voter count derived from slim voterUids + legacy voters
+  const estimatedUniqueVoterCount = useMemo(() => {
+    const uids = new Set<string>();
+    queryFilteredRequests.forEach((req) => {
+      if (req.voterUids && req.voterUids.length > 0) {
+        req.voterUids.forEach((uid) => uids.add(uid));
+      }
+      if (req.voters && req.voters.length > 0) {
+        req.voters.forEach((v) => uids.add(v.uid));
+      }
+    });
+    return uids.size;
+  }, [queryFilteredRequests]);
+
+  // Group requests by voter who cast a vote (uses on-demand /votes cache + legacy voters)
   const groupedByVoterRequests = useMemo(() => {
     const groups: {
       voterId: string;
@@ -1311,8 +1465,9 @@ export default function App() {
     }[] = [];
 
     queryFilteredRequests.forEach((req) => {
-      if (req.voters && req.voters.length > 0) {
-        req.voters.forEach((v) => {
+      const votersForSong = getMergedVotersForSong(req);
+      if (votersForSong.length > 0) {
+        votersForSong.forEach((v) => {
           const vUid = v.uid;
           const vName = (v.displayName || 'Anonymous').trim();
           const vEmail = (v.email || '').trim();
@@ -1326,7 +1481,7 @@ export default function App() {
             groups.push({
               voterId: vUid,
               voterName: vName,
-              voterEmail: vEmail || 'No Email',
+              voterEmail: vEmail,
               songs: [req]
             });
           }
@@ -1336,7 +1491,7 @@ export default function App() {
 
     // Sort groups dynamically: first voters with more voted songs, then alphabetically by name
     return groups.sort((a, b) => b.songs.length - a.songs.length || a.voterName.localeCompare(b.voterName));
-  }, [queryFilteredRequests]);
+  }, [queryFilteredRequests, songVotersCache]);
 
   // Group requests by artist
   const groupedByArtistRequests = useMemo(() => {
@@ -2332,7 +2487,13 @@ export default function App() {
                         );
 
                         const isVotingLocked = isRequestPhaseLocked && userRole === 'user';
-                        const deviceConflict = isSongVotedByOtherAccountOnDevice(req.id, currentUser?.uid, req.voters);
+                        const deviceConflict = isSongVotedByOtherAccountOnDevice(
+                          req.id,
+                          currentUser?.uid,
+                          req.voters,
+                          req.voterUids,
+                          req.voterDevices
+                        );
                         const voteButton = (
                           <div className="flex-shrink-0 min-w-[70px] text-right z-10">
                             {isVotingLocked ? (
@@ -2812,6 +2973,18 @@ export default function App() {
                   </div>
 
                   <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 w-full md:w-auto">
+                    {trashedSongs.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowTrashPanel((prev) => !prev)}
+                        className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-red-950/30 hover:bg-red-950/60 border border-red-500/30 text-red-300 text-xs font-bold transition cursor-pointer whitespace-nowrap"
+                        title="View deleted tracks in Trash & Purge permanently"
+                      >
+                        <Trash2 className="w-3.5 h-3.5 text-red-400" />
+                        <span>Trash ({trashedSongs.length})</span>
+                      </button>
+                    )}
+
                     {/* Download Ranked Text File Button */}
                     <button
                       type="button"
@@ -2837,6 +3010,49 @@ export default function App() {
                     </div>
                   </div>
                 </div>
+
+                {/* Soft-Deleted Trash Management Drawer */}
+                {trashedSongs.length > 0 && showTrashPanel && (
+                  <div className="bg-red-950/20 border border-red-500/30 rounded-xl p-3.5 space-y-3">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div>
+                        <h5 className="text-xs font-black text-red-300 uppercase tracking-wide flex items-center gap-1.5">
+                          <Trash2 className="w-3.5 h-3.5 text-red-400" />
+                          <span>Trash Bin ({trashedSongs.length} removed {trashedSongs.length === 1 ? 'track' : 'tracks'})</span>
+                        </h5>
+                        <p className="text-[10px] text-slate-400 mt-0.5">
+                          Tracks here are hidden from Dancer Hub via Delta Sync. You can restore them or permanently purge them from Firestore.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isPurgingTrash}
+                        onClick={handlePurgeTrashedSongs}
+                        className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 disabled:opacity-50 text-white font-black text-[10px] uppercase tracking-wide transition cursor-pointer flex items-center gap-1.5 self-start sm:self-auto"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>{isPurgingTrash ? 'Purging...' : `Purge Trash (${trashedSongs.length})`}</span>
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-48 overflow-y-auto pr-1">
+                      {trashedSongs.map((item) => (
+                        <div key={item.id} className="bg-slate-950/80 border border-slate-800 rounded-lg p-2 flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="text-[11px] font-bold text-slate-200 truncate">{item.title}</p>
+                            <p className="text-[9px] text-slate-400 truncate">{item.artist} • {item.votesCount} votes</p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleAdminStatusUpdate(item.id, 'pending')}
+                            className="px-2 py-1 rounded bg-slate-800 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/20 text-[9px] font-bold cursor-pointer flex-shrink-0 transition"
+                          >
+                            Restore
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 {/* Sub-Control Row with View Mode Toggles & Stats */}
                 <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pt-1">
@@ -2873,7 +3089,7 @@ export default function App() {
                       }`}
                       type="button"
                     >
-                      🗳️ By Voter ({groupedByVoterRequests.length})
+                      🗳️ By Voter ({estimatedUniqueVoterCount})
                     </button>
                     <button
                       onClick={() => setOrganizerViewMode('artist')}
@@ -2897,7 +3113,7 @@ export default function App() {
                     )}
                     {organizerViewMode === 'voter' && (
                       <span className="px-2.5 py-0.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 font-black">
-                        Total Voters: {groupedByVoterRequests.length}
+                        Total Voters: {loadingVoterTab ? '...' : groupedByVoterRequests.length}
                       </span>
                     )}
                     {organizerViewMode === 'artist' && (
@@ -3139,7 +3355,11 @@ export default function App() {
                       })
                     )
                   ) : organizerViewMode === 'voter' ? (
-                    groupedByVoterRequests.length === 0 ? (
+                    loadingVoterTab && groupedByVoterRequests.length === 0 ? (
+                      <div className="py-8 text-center text-slate-400 bg-slate-950/40 rounded-xl border border-slate-800 text-xs">
+                        Loading voter breakdown...
+                      </div>
+                    ) : groupedByVoterRequests.length === 0 ? (
                       <div className="py-8 text-center text-slate-500 bg-slate-950/40 rounded-xl border border-slate-800">
                         No tracks match current inquiry parameters or no votes have been cast.
                       </div>
@@ -3158,7 +3378,10 @@ export default function App() {
                                   {group.voterName.charAt(0).toUpperCase()}
                                 </div>
                                 <div className="text-[11px] font-bold text-white">
-                                  {group.voterName} <span className="text-[9px] text-slate-500 font-normal">({group.voterEmail})</span>
+                                  {group.voterName}{' '}
+                                  {group.voterEmail && (
+                                    <span className="text-[9px] text-slate-500 font-normal">({group.voterEmail})</span>
+                                  )}
                                 </div>
                               </div>
                               <div className="flex items-center gap-1.5 flex-shrink-0">
@@ -3540,25 +3763,29 @@ export default function App() {
                             </div>
                           </div>
 
-                          {req.voters && req.voters.length > 0 && (
-                            <div className="bg-slate-950/45 p-2 rounded-lg border border-slate-850 text-[9px] space-y-1">
-                              <span className="block text-[8px] text-slate-505 font-black uppercase tracking-wider">
-                                Track Voters ({req.voters.length}):
-                              </span>
-                              <div className="flex flex-wrap gap-1">
-                                {req.voters.map((voter) => (
-                                  <span
-                                    key={voter.uid}
-                                    className="inline-flex items-center gap-1 rounded bg-slate-900 border border-slate-800 px-1.5 py-0.5 text-[8px] text-slate-300"
-                                    title={voter.email || voter.displayName}
-                                  >
-                                    <span className="h-1 w-1 rounded-full bg-brand-yellow" />
-                                    <span>{voter.displayName}</span>
-                                  </span>
-                                ))}
+                          {(() => {
+                            const mergedVoters = getMergedVotersForSong(req);
+                            if (mergedVoters.length === 0) return null;
+                            return (
+                              <div className="bg-slate-950/45 p-2 rounded-lg border border-slate-850 text-[9px] space-y-1">
+                                <span className="block text-[8px] text-slate-505 font-black uppercase tracking-wider">
+                                  Track Voters ({mergedVoters.length}):
+                                </span>
+                                <div className="flex flex-wrap gap-1">
+                                  {mergedVoters.map((voter) => (
+                                    <span
+                                      key={voter.uid}
+                                      className="inline-flex items-center gap-1 rounded bg-slate-900 border border-slate-800 px-1.5 py-0.5 text-[8px] text-slate-300"
+                                      title={voter.email || voter.displayName}
+                                    >
+                                      <span className="h-1 w-1 rounded-full bg-brand-yellow" />
+                                      <span>{voter.displayName}</span>
+                                    </span>
+                                  ))}
+                                </div>
                               </div>
-                            </div>
-                          )}
+                            );
+                          })()}
 
                           {req.youtubeUrl && (
                             <div className="text-[10px] pt-1">
@@ -3882,7 +4109,13 @@ export default function App() {
                           })
                         )
                       ) : organizerViewMode === 'voter' ? (
-                        groupedByVoterRequests.length === 0 ? (
+                        loadingVoterTab && groupedByVoterRequests.length === 0 ? (
+                          <tr>
+                            <td colSpan={7} className="py-6 text-center text-slate-400">
+                              Loading voter breakdown...
+                            </td>
+                          </tr>
+                        ) : groupedByVoterRequests.length === 0 ? (
                           <tr>
                             <td colSpan={7} className="py-6 text-center text-slate-500">
                               No tracks match current inquiry parameters or no votes have been cast.
@@ -3908,9 +4141,11 @@ export default function App() {
                                           <span className="font-extrabold text-white text-xs sm:text-sm">
                                             {group.voterName}
                                           </span>
-                                          <span className="text-[9px] text-slate-505 text-slate-400 font-mono ml-1">
-                                            ({group.voterEmail})
-                                          </span>
+                                          {group.voterEmail && (
+                                            <span className="text-[9px] text-slate-505 text-slate-400 font-mono ml-1">
+                                              ({group.voterEmail})
+                                            </span>
+                                          )}
                                           {isExpanded ? (
                                             <ChevronUp className="w-3.5 h-3.5 text-slate-400" />
                                           ) : (
@@ -4648,51 +4883,64 @@ export default function App() {
                 </div>
 
                 <div className="space-y-1.5 max-h-[220px] overflow-y-auto pr-1 scrollbar-thin scrollbar-thumb-slate-800">
-                  {!viewingVotersSong.voters || viewingVotersSong.voters.length === 0 ? (
-                    <div className="text-center py-4 text-slate-500 space-y-1">
-                      <p className="text-[11px] italic">No custom user votes logged yet.</p>
-                      <p className="text-[9px] text-slate-500 max-w-xs mx-auto">
-                        This track currently has default starting upvotes. Custom user clicks will log attendee profiles.
-                      </p>
-                    </div>
-                  ) : (
-                    <div className="space-y-1.5">
-                      <p className="text-[9px] font-black text-slate-500 uppercase tracking-wider mb-1">
-                        Dancers who cast a vote ({viewingVotersSong.voters.length}):
-                      </p>
-                      {viewingVotersSong.voters.map((voter, index) => (
-                        <div
-                          key={voter.uid + '-' + index}
-                          className="flex items-center gap-2 bg-slate-950/50 border border-slate-850 p-2 rounded-xl text-left"
-                        >
-                          <div className="w-6 h-6 rounded-full bg-slate-900 border border-slate-800 text-brand-yellow flex items-center justify-center font-black text-[10px]">
-                            {voter.displayName.charAt(0).toUpperCase()}
-                          </div>
-                          <div className="min-w-0 flex-1">
-                            <p className="text-xs font-bold text-white truncate leading-tight">
-                              {voter.displayName}
-                            </p>
-                            {voter.email && (
-                              <p className="text-[9px] text-slate-400 truncate leading-none mt-0.5">
-                                {voter.email}
-                              </p>
-                            )}
-                          </div>
-                          <div className="flex flex-col items-end gap-0.5 flex-shrink-0">
-                            <span className="text-[8px] font-medium text-slate-500 bg-slate-900 border border-slate-800 px-1.5 py-0.5 rounded flex items-center gap-1">
-                              <span className="h-1 w-1 rounded-full bg-emerald-400" />
-                              <span>Signed</span>
-                            </span>
-                            {voter.deviceId && (
-                              <span className="text-[7.5px] font-mono text-emerald-400/80 bg-emerald-950/40 px-1.5 py-0.5 rounded border border-emerald-500/20" title={`Verified Unique Device Fingerprint: ${voter.deviceId}`}>
-                                🔒 Dev: {voter.deviceId.slice(0, 8)}
-                              </span>
-                            )}
-                          </div>
+                  {(() => {
+                    const modalVoters = getMergedVotersForSong(viewingVotersSong);
+                    if (loadingModalVoters && modalVoters.length === 0) {
+                      return (
+                        <div className="text-center py-6 text-slate-400 text-xs">
+                          Loading voter profiles...
                         </div>
-                      ))}
-                    </div>
-                  )}
+                      );
+                    }
+                    if (modalVoters.length === 0) {
+                      return (
+                        <div className="text-center py-4 text-slate-500 space-y-1">
+                          <p className="text-[11px] italic">No custom user votes logged yet.</p>
+                          <p className="text-[9px] text-slate-500 max-w-xs mx-auto">
+                            This track currently has default starting upvotes. Custom user clicks will log attendee profiles.
+                          </p>
+                        </div>
+                      );
+                    }
+                    return (
+                      <div className="space-y-1.5">
+                        <p className="text-[9px] font-black text-slate-500 uppercase tracking-wider mb-1">
+                          Dancers who cast a vote ({modalVoters.length}):
+                        </p>
+                        {modalVoters.map((voter, index) => (
+                          <div
+                            key={voter.uid + '-' + index}
+                            className="flex items-center gap-2 bg-slate-950/50 border border-slate-850 p-2 rounded-xl text-left"
+                          >
+                            <div className="w-6 h-6 rounded-full bg-slate-900 border border-slate-800 text-brand-yellow flex items-center justify-center font-black text-[10px]">
+                              {voter.displayName.charAt(0).toUpperCase()}
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <p className="text-xs font-bold text-white truncate leading-tight">
+                                {voter.displayName}
+                              </p>
+                              {voter.email && (
+                                <p className="text-[9px] text-slate-400 truncate leading-none mt-0.5">
+                                  {voter.email}
+                                </p>
+                              )}
+                            </div>
+                            <div className="flex flex-col items-end gap-0.5 flex-shrink-0">
+                              <span className="text-[8px] font-medium text-slate-500 bg-slate-900 border border-slate-800 px-1.5 py-0.5 rounded flex items-center gap-1">
+                                <span className="h-1 w-1 rounded-full bg-emerald-400" />
+                                <span>Signed</span>
+                              </span>
+                              {voter.deviceId && (
+                                <span className="text-[7.5px] font-mono text-emerald-400/80 bg-emerald-950/40 px-1.5 py-0.5 rounded border border-emerald-500/20" title={`Verified Unique Device Fingerprint: ${voter.deviceId}`}>
+                                  🔒 Dev: {voter.deviceId.slice(0, 8)}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 <div className="pt-1.5">

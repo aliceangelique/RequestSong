@@ -97,12 +97,11 @@ export function getDeviceId(): string {
     devId = getCookie(DEVICE_ID_KEY);
   }
 
-  // 3. Generate new persistent ID if neither exists
+  // 3. Generate new persistent compact ID if neither exists (~18 chars to keep Firestore docs slim)
   if (!devId || devId.length < 10) {
-    const hwFp = getHardwareFingerprint();
-    const entropy = Math.random().toString(36).substring(2, 10) + Math.random().toString(36).substring(2, 10);
-    const ts = Date.now().toString(36);
-    devId = `dev_${hwFp}_${ts}_${entropy}`;
+    const hwFp = getHardwareFingerprint().replace(/^fp_/, '');
+    const entropy = Math.random().toString(36).substring(2, 8);
+    devId = `d_${hwFp}_${entropy}`;
   }
 
   // Ensure mirrored across storage layers
@@ -188,11 +187,22 @@ export interface AntiCheatCheckResult {
 export function checkDeviceAlreadyVoted(
   songId: string,
   currentUid: string,
-  songVoters?: { uid: string; displayName?: string; deviceId?: string }[]
+  songVoters?: { uid: string; displayName?: string; deviceId?: string }[],
+  voterUids?: string[],
+  voterDevices?: string[]
 ): AntiCheatCheckResult {
   const currentDeviceId = getDeviceId();
 
-  // Check 1: Check song document's voters list from Firestore
+  // Check 1a: Slim Firestore voterUids + voterDevices arrays
+  const userAlreadyInSlimList = !!(voterUids && voterUids.includes(currentUid));
+  if (!userAlreadyInSlimList && voterDevices && voterDevices.includes(currentDeviceId)) {
+    return {
+      isBlocked: true,
+      reason: 'This device has already cast a vote for this song using another account. Multi-account voting is locked to keep the dance floor fair!'
+    };
+  }
+
+  // Check 1b: Legacy Firestore voters map list
   if (songVoters && songVoters.length > 0) {
     const conflictingVoter = songVoters.find(
       (v) => v.deviceId && v.deviceId === currentDeviceId && v.uid !== currentUid
@@ -228,12 +238,20 @@ export function checkDeviceAlreadyVoted(
 export function isSongVotedByOtherAccountOnDevice(
   songId: string,
   currentUid: string | undefined,
-  songVoters?: { uid: string; displayName?: string; deviceId?: string }[]
+  songVoters?: { uid: string; displayName?: string; deviceId?: string }[],
+  voterUids?: string[],
+  voterDevices?: string[]
 ): { hasConflict: boolean; accountName?: string } {
   if (!currentUid) return { hasConflict: false };
   const currentDeviceId = getDeviceId();
 
-  // Check Firestore voters
+  // Check slim Firestore arrays
+  const userAlreadyInSlimList = !!(voterUids && voterUids.includes(currentUid));
+  if (!userAlreadyInSlimList && voterDevices && voterDevices.includes(currentDeviceId)) {
+    return { hasConflict: true, accountName: 'Another account' };
+  }
+
+  // Check legacy Firestore voters
   if (songVoters && songVoters.length > 0) {
     const conflict = songVoters.find(
       (v) => v.deviceId && v.deviceId === currentDeviceId && v.uid !== currentUid

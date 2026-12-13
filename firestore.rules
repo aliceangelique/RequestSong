@@ -40,12 +40,14 @@ service cloud.firestore {
         && data.creatorName is string && data.creatorName.size() >= 1 && data.creatorName.size() <= 200
         && data.creatorEmail is string && data.creatorEmail.size() >= 1 && data.creatorEmail.size() <= 200
         && data.votesCount is int && data.votesCount >= -100 && data.votesCount <= 1000000
-        && data.status is string && (data.status == "pending" || data.status == "approved" || data.status == "rejected" || data.status == "played")
+        && data.status is string && (data.status == "pending" || data.status == "approved" || data.status == "rejected" || data.status == "played" || data.status == "deleted")
         && (!('dancePart' in data) || data.dancePart is string)
         && (!('youtubeUrl' in data) || data.youtubeUrl is string)
         && (!('timestamp' in data) || data.timestamp is string)
         && (!('eventId' in data) || data.eventId is string)
         && (!('creatorDeviceId' in data) || (data.creatorDeviceId is string && data.creatorDeviceId.size() <= 128))
+        && (!('voterUids' in data) || (data.voterUids is list && data.voterUids.size() <= 1000 && (data.voterUids.size() == 0 || data.voterUids[0] is string)))
+        && (!('voterDevices' in data) || (data.voterDevices is list && data.voterDevices.size() <= 1000 && (data.voterDevices.size() == 0 || data.voterDevices[0] is string)))
         && (!('voters' in data) || (data.voters is list && data.voters.size() <= 1000));
     }
 
@@ -117,7 +119,7 @@ service cloud.firestore {
             (incoming().votesCount == resource.data.votesCount + 1 && existsAfter(/databases/$(database)/documents/songRequests/$(requestId)/votes/$(request.auth.uid)))
             || (incoming().votesCount == resource.data.votesCount - 1 && !existsAfter(/databases/$(database)/documents/songRequests/$(requestId)/votes/$(request.auth.uid)))
            )
-           && incoming().diff(resource.data).affectedKeys().hasOnly(['votesCount', 'updatedAt', 'voters'])
+           && incoming().diff(resource.data).affectedKeys().hasOnly(['votesCount', 'updatedAt', 'voters', 'voterUids', 'voterDevices'])
            && incoming().updatedAt == request.time)
            
           ||
