@@ -18,9 +18,16 @@ service cloud.firestore {
     }
 
     function isAdmin() {
-      return isVerified() 
-        && (request.auth.token.email == "Digimon.Angelique@gmail.com" 
-            || request.auth.token.email.lower() == "digimon.angelique@gmail.com");
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && 'email' in request.auth.token
+        && request.auth.token.email.lower() in [
+          "digimon.angelique@gmail.com",
+          "musicpemika2@gmail.com",
+          "phatzasianline@gmail.com",
+          "natthapon.kth@gmail.com",
+          "amis.pony@gmail.com"
+        ];
     }
 
     function isValidId(id) {

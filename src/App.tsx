@@ -395,10 +395,17 @@ export default function App() {
     return null;
   }, [firebaseUser]);
 
-  // Admin identity check (specifically Digimon.Angelique@gmail.com specified by user context)
+  // Organizer/Admin identity check
   const isAdmin = useMemo(() => {
-    if (!currentUser) return false;
-    return currentUser.email?.toLowerCase() === 'digimon.angelique@gmail.com';
+    if (!currentUser?.email) return false;
+    const organizerEmails = new Set([
+      'digimon.angelique@gmail.com',
+      'musicpemika2@gmail.com',
+      'phatzasianline@gmail.com',
+      'natthapon.kth@gmail.com',
+      'amis.pony@gmail.com'
+    ]);
+    return organizerEmails.has(currentUser.email.toLowerCase());
   }, [currentUser]);
 
   // Only Organizer View keeps a live onSnapshot stream; Dancers use load-once + delayed Delta Sync
@@ -1083,7 +1090,7 @@ export default function App() {
         didSucceed = false;
 
         const errMsg = err instanceof Error ? err.message : String(err);
-        alert(`Failed to create online event on Firebase:\n${errMsg}\n\nPlease verify that you are logged in using our admin credentials (digimon.angelique@gmail.com).`);
+        alert(`Failed to create online event on Firebase:\n${errMsg}\n\nPlease verify that you are logged in using an authorized organizer Google account.`);
         return;
       }
     }
@@ -4828,7 +4835,7 @@ export default function App() {
                         </div>
 
                         <p className="text-[9px] text-slate-400 text-center leading-normal pt-1">
-                          To access both <strong>Organizer</strong> and <strong>Dancer</strong> views, you must authenticate securely via Google as <strong className="text-white">Digimon.Angelique@gmail.com</strong>.
+                          To access both <strong>Organizer</strong> and <strong>Dancer</strong> views, you must authenticate securely via Google using an authorized <strong className="text-white">Organizer</strong> account.
                         </p>
                       </>
                     )}
