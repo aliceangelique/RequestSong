@@ -12,7 +12,10 @@ import {
   arrayUnion,
   arrayRemove,
   query,
-  where
+  where,
+  limit,
+  getDoc,
+  getDocs
 } from 'firebase/firestore';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import {
@@ -49,7 +52,8 @@ import {
   Edit,
   Download,
   ShieldAlert,
-  ShieldCheck
+  ShieldCheck,
+  RefreshCw
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
@@ -62,6 +66,7 @@ import {
   signInGuest,
   handleSignOut,
   handleFirestoreError,
+  logFirestoreError,
   OperationType
 } from './firebase';
 import { SongRequest, DanceEvent } from './types';
@@ -263,6 +268,8 @@ export default function App() {
   const [selectedEventId, setSelectedEventId] = useState<string>('event_1');
   const [activeEventId, setActiveEventId] = useState<string>('event_1');
   const [dancerSelectedEventId, setDancerSelectedEventId] = useState<string>('');
+  const [eventsReady, setEventsReady] = useState<boolean>(false);
+  const [dbStatusError, setDbStatusError] = useState<string | null>(null);
   const [isRequestPhaseLocked, setIsRequestPhaseLocked] = useState<boolean>(false);
   
   // Event inputs
@@ -381,28 +388,37 @@ export default function App() {
     return null;
   }, [firebaseUser]);
 
+  // Admin identity check (specifically Digimon.Angelique@gmail.com specified by user context)
+  const isAdmin = useMemo(() => {
+    if (!currentUser) return false;
+    return currentUser.email?.toLowerCase() === 'digimon.angelique@gmail.com';
+  }, [currentUser]);
+
+  // Only Organizer View keeps a live onSnapshot stream; Dancers use load-once + delayed Delta Sync
+  const isRealtimeMode = isAdmin && userRole === 'organizer';
+
   // Hook for Firebase/offline song requests and upvoting
   const {
     requests,
     loading,
+    isRefreshing,
     error,
     votedSongIds,
+    lastSyncedAt,
+    refreshCooldown,
+    refreshSongs,
     upvoteSong,
     unvoteSong,
     submitSongRequest,
     checkDuplicateSong
   } = useFirebaseSongs({
     currentUser,
-    effectiveEventId
+    effectiveEventId,
+    eventsReady,
+    isRealtimeMode
   });
 
-  const connectionError = !!error;
-
-  // Admin identity check (specifically Digimon.Angelique@gmail.com specified by user context)
-  const isAdmin = useMemo(() => {
-    if (!currentUser) return false;
-    return currentUser.email?.toLowerCase() === 'digimon.angelique@gmail.com';
-  }, [currentUser]);
+  const connectionError = !!error || !!dbStatusError;
 
   // Secure admin guardrail: revert non-admin users straight to the user dancer workspace
   useEffect(() => {
@@ -466,85 +482,174 @@ export default function App() {
     return () => unsubscribe();
   }, []);
 
-  // Listen for globally designated Active Event setting
+  // Initialize Event & Active Settings ONCE (eliminates multi-query flickering on startup)
   useEffect(() => {
-    if (!db || !isFirebaseConfigured) {
-      const saved = localStorage.getItem('rpd_active_event_id');
-      if (saved) {
-        setActiveEventId(saved);
-      } else {
-        setActiveEventId('event_1');
-      }
-      const savedLock = localStorage.getItem('rpd_request_phase_locked');
-      setIsRequestPhaseLocked(savedLock === 'true');
-      return;
-    }
+    let isCancelled = false;
 
-    const docConfigRef = doc(db, 'settings', 'activeEvent');
-    const unsubscribe = onSnapshot(
-      docConfigRef,
-      (docSnap) => {
-        if (docSnap.exists()) {
-          const data = docSnap.data();
-          if (data) {
-            if (data.activeEventId) {
-              setActiveEventId(data.activeEventId);
-            }
-            setIsRequestPhaseLocked(!!data.isRequestPhaseLocked);
-          }
-        } else {
-          setActiveEventId('event_1');
-          setIsRequestPhaseLocked(false);
-        }
-      },
-      (error) => {
-        console.warn("Firestore activeEvent settings query restricted. Using local.", error);
-        const saved = localStorage.getItem('rpd_active_event_id');
-        if (saved) {
-          setActiveEventId(saved);
-        } else {
-          setActiveEventId('event_1');
-        }
-        const savedLock = localStorage.getItem('rpd_request_phase_locked');
-        setIsRequestPhaseLocked(savedLock === 'true');
-        handleFirestoreError(error, OperationType.GET, 'settings/activeEvent');
-      }
-    );
-
-    return () => unsubscribe();
-  }, []);
-
-  // Listen for Firestore Events updates with robust localStorage fallback
-  useEffect(() => {
-    if (!db || !isFirebaseConfigured) {
+    const loadLocalFallbackEvents = (): DanceEvent[] => {
       const saved = localStorage.getItem('rpd_offline_dance_events');
       if (saved) {
         try {
           const parsed = JSON.parse(saved);
-          if (parsed && parsed.length > 0) {
-            setEvents(parsed);
-            setSelectedEventId(parsed[0].id);
-          } else {
-            setEvents(INITIAL_OFFLINE_EVENTS);
-            setSelectedEventId('event_1');
-            localStorage.setItem('rpd_offline_dance_events', JSON.stringify(INITIAL_OFFLINE_EVENTS));
-          }
+          if (Array.isArray(parsed) && parsed.length > 0) return parsed;
         } catch {
-          setEvents(INITIAL_OFFLINE_EVENTS);
-          setSelectedEventId('event_1');
-          localStorage.setItem('rpd_offline_dance_events', JSON.stringify(INITIAL_OFFLINE_EVENTS));
+          // Ignore invalid cache
+        }
+      }
+      localStorage.setItem('rpd_offline_dance_events', JSON.stringify(INITIAL_OFFLINE_EVENTS));
+      return INITIAL_OFFLINE_EVENTS;
+    };
+
+    const getEventStartMs = (ev: DanceEvent) => {
+      const timeStr = ev.time;
+      if (timeStr && timeStr.includes('|')) {
+        const parts = timeStr.split('|');
+        if (parts[0] && parts[1]) {
+          const dt = new Date(`${parts[0]}T${parts[1]}:00`);
+          if (!isNaN(dt.getTime())) return dt.getTime();
+        }
+      }
+      const parsed = new Date(timeStr);
+      return !isNaN(parsed.getTime()) ? parsed.getTime() : Infinity;
+    };
+
+    async function bootstrapEventsAndSettings() {
+      if (!db || !isFirebaseConfigured) {
+        const savedActive = localStorage.getItem('rpd_active_event_id') || 'event_1';
+        const savedLock = localStorage.getItem('rpd_request_phase_locked') === 'true';
+        const localEvents = loadLocalFallbackEvents();
+        if (isCancelled) return;
+        setActiveEventId(savedActive);
+        setIsRequestPhaseLocked(savedLock);
+        setEvents(localEvents);
+        setSelectedEventId(localEvents[0].id);
+        const upcoming = [...localEvents].filter((ev) => !isEventPast(ev)).sort((a, b) => getEventStartMs(a) - getEventStartMs(b));
+        setDancerSelectedEventId(upcoming[0]?.id || (localEvents.some((e) => e.id === savedActive) ? savedActive : localEvents[0].id));
+        setEventsReady(true);
+        return;
+      }
+
+      const [settingsRes, eventsRes] = await Promise.allSettled([
+        getDoc(doc(db, 'settings', 'activeEvent')),
+        getDocs(query(collection(db, 'danceEvents'), limit(50)))
+      ]);
+
+      if (isCancelled) return;
+
+      let resolvedActiveId = localStorage.getItem('rpd_active_event_id') || 'event_1';
+      let resolvedLock = localStorage.getItem('rpd_request_phase_locked') === 'true';
+      let hadError = false;
+      let errText: string | null = null;
+
+      if (settingsRes.status === 'fulfilled') {
+        const docSnap = settingsRes.value;
+        if (docSnap.exists()) {
+          const data = docSnap.data();
+          if (data?.activeEventId) {
+            resolvedActiveId = data.activeEventId;
+            localStorage.setItem('rpd_active_event_id', resolvedActiveId);
+          }
+          resolvedLock = !!data?.isRequestPhaseLocked;
+          localStorage.setItem('rpd_request_phase_locked', String(resolvedLock));
         }
       } else {
-        setEvents(INITIAL_OFFLINE_EVENTS);
-        setSelectedEventId('event_1');
-        localStorage.setItem('rpd_offline_dance_events', JSON.stringify(INITIAL_OFFLINE_EVENTS));
+        hadError = true;
+        errText = settingsRes.reason?.message || String(settingsRes.reason);
+        logFirestoreError(settingsRes.reason, OperationType.GET, 'settings/activeEvent');
       }
-      return;
+
+      let resolvedEvents: DanceEvent[] = [];
+      if (eventsRes.status === 'fulfilled') {
+        const list: DanceEvent[] = [];
+        eventsRes.value.forEach((docSnap) => {
+          const data = docSnap.data();
+          list.push({
+            id: docSnap.id,
+            name: data.name || '',
+            place: data.place || '',
+            time: data.time || '',
+            createdAt: data.createdAt,
+            instagramUrl: data.instagramUrl || ''
+          });
+        });
+
+        const savedOffline = localStorage.getItem('rpd_offline_dance_events');
+        let combined = [...list];
+        if (savedOffline) {
+          try {
+            const parsedOffline = JSON.parse(savedOffline) as DanceEvent[];
+            if (Array.isArray(parsedOffline)) {
+              parsedOffline.forEach((offEv) => {
+                if (!combined.some((onEv) => onEv.id === offEv.id)) {
+                  combined.push(offEv);
+                }
+              });
+            }
+          } catch {
+            // Ignore invalid cache
+          }
+        }
+        resolvedEvents = combined.length > 0
+          ? combined.sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0))
+          : INITIAL_OFFLINE_EVENTS;
+        if (list.length > 0) {
+          localStorage.setItem('rpd_offline_dance_events', JSON.stringify(resolvedEvents));
+        }
+      } else {
+        hadError = true;
+        errText = errText || eventsRes.reason?.message || String(eventsRes.reason);
+        logFirestoreError(eventsRes.reason, OperationType.LIST, 'danceEvents');
+        resolvedEvents = loadLocalFallbackEvents();
+      }
+
+      setActiveEventId(resolvedActiveId);
+      setIsRequestPhaseLocked(resolvedLock);
+      setEvents(resolvedEvents);
+      setSelectedEventId((prev) => (prev && resolvedEvents.some((ev) => ev.id === prev) ? prev : resolvedEvents[0].id));
+
+      const upcoming = [...resolvedEvents].filter((ev) => !isEventPast(ev)).sort((a, b) => getEventStartMs(a) - getEventStartMs(b));
+      const initialDancerEventId = upcoming.length > 0
+        ? upcoming[0].id
+        : (resolvedEvents.some((e) => e.id === resolvedActiveId) ? resolvedActiveId : resolvedEvents[0].id);
+      setDancerSelectedEventId((prev) => (prev && resolvedEvents.some((e) => e.id === prev) ? prev : initialDancerEventId));
+
+      if (hadError && errText) {
+        setDbStatusError(errText);
+      } else {
+        setDbStatusError(null);
+      }
+      setEventsReady(true);
     }
 
-    const eventsRef = collection(db, 'danceEvents');
-    const unsubscribe = onSnapshot(
-      eventsRef,
+    bootstrapEventsAndSettings();
+
+    return () => {
+      isCancelled = true;
+    };
+  }, []);
+
+  // Attach real-time listeners for settings & events ONLY in Organizer View (saves reads for all dancers)
+  useEffect(() => {
+    if (!isRealtimeMode || !db || !isFirebaseConfigured) return;
+
+    const unsubSettings = onSnapshot(
+      doc(db, 'settings', 'activeEvent'),
+      (docSnap) => {
+        if (docSnap.exists()) {
+          const data = docSnap.data();
+          if (data?.activeEventId) setActiveEventId(data.activeEventId);
+          setIsRequestPhaseLocked(!!data?.isRequestPhaseLocked);
+        }
+        setDbStatusError(null);
+      },
+      (err) => {
+        logFirestoreError(err, OperationType.GET, 'settings/activeEvent');
+        setDbStatusError(err.message);
+      }
+    );
+
+    const unsubEvents = onSnapshot(
+      query(collection(db, 'danceEvents'), limit(50)),
       (snapshot) => {
         const list: DanceEvent[] = [];
         snapshot.forEach((docSnap) => {
@@ -558,60 +663,25 @@ export default function App() {
             instagramUrl: data.instagramUrl || ''
           });
         });
-        
-        // Merge offline-created local events so simulated and sandbox users see their creation instantly
-        const savedOffline = localStorage.getItem('rpd_offline_dance_events');
-        let combined = [...list];
-        if (savedOffline) {
-          try {
-            const parsedOffline = JSON.parse(savedOffline) as DanceEvent[];
-            if (Array.isArray(parsedOffline)) {
-              parsedOffline.forEach((offEv) => {
-                if (!combined.some((onEv) => onEv.id === offEv.id)) {
-                  combined.push(offEv);
-                }
-              });
-            }
-          } catch (e) {
-            console.warn("Error merging offline reference events.", e);
-          }
-        }
-
-        if (combined.length > 0) {
-          const sortedList = combined.sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
+        if (list.length > 0) {
+          const sortedList = list.sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
           setEvents(sortedList);
-          // Set active event if not set or invalid
-          setSelectedEventId((prev) => {
-            if (prev && sortedList.some((ev) => ev.id === prev)) return prev;
-            return sortedList[0].id;
-          });
-        } else {
-          setEvents(INITIAL_OFFLINE_EVENTS);
-          setSelectedEventId('event_1');
+          localStorage.setItem('rpd_offline_dance_events', JSON.stringify(sortedList));
+          setSelectedEventId((prev) => (prev && sortedList.some((ev) => ev.id === prev) ? prev : sortedList[0].id));
         }
+        setDbStatusError(null);
       },
-      (error) => {
-        console.warn("Firestore events query restricted, using local state instead.");
-        const saved = localStorage.getItem('rpd_offline_dance_events');
-        if (saved) {
-          try {
-            const parsed = JSON.parse(saved);
-            setEvents(parsed);
-            if (parsed.length > 0) setSelectedEventId(parsed[0].id);
-          } catch {
-            setEvents(INITIAL_OFFLINE_EVENTS);
-            setSelectedEventId('event_1');
-          }
-        } else {
-          setEvents(INITIAL_OFFLINE_EVENTS);
-          setSelectedEventId('event_1');
-        }
-        handleFirestoreError(error, OperationType.LIST, 'danceEvents');
+      (err) => {
+        logFirestoreError(err, OperationType.LIST, 'danceEvents');
+        setDbStatusError(err.message);
       }
     );
 
-    return () => unsubscribe();
-  }, []);
+    return () => {
+      unsubSettings();
+      unsubEvents();
+    };
+  }, [isRealtimeMode]);
 
   // Auth Handlers
   const triggerGoogleSignInFlow = async () => {
@@ -1404,7 +1474,7 @@ export default function App() {
                   ? 'bg-amber-950/40 text-amber-400 border border-amber-500/20' 
                   : 'bg-green-950/20 text-green-400 border border-green-500/10'
               }`}>
-                {connectionError ? 'Offline Safe-Mode' : 'Cloud Sync Active'}
+                {connectionError ? 'ระบบขัดข้องชั่วคราว' : isRealtimeMode ? 'Live Sync Active' : 'Smart Sync (45s)'}
               </span>
             )}
           </span>
@@ -1558,22 +1628,24 @@ export default function App() {
       {/* CORE PORTAL VIEWPORT */}
       <main className="max-w-5xl w-full mx-auto p-4 flex-1 flex flex-col gap-6">
 
-        {/* CONNECTION FALLBACK WARNING BANNER */}
+        {/* SYSTEM ISSUE WARNING BANNER */}
         {connectionError && (
           <motion.div 
             initial={{ opacity: 0, y: -10 }} 
             animate={{ opacity: 1, y: 0 }}
-            className="bg-amber-950/30 border border-amber-500/20 text-amber-200 rounded-2xl p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4"
+            className="bg-amber-950/30 border border-amber-500/30 text-amber-200 rounded-2xl p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4"
+            id="system-error-banner"
           >
             <div className="flex items-start gap-3">
               <div className="p-2 rounded-xl bg-amber-500/10 text-amber-400 border border-amber-500/20 mt-0.5">
-                <WifiOff className="w-5 h-5" />
+                <AlertCircle className="w-5 h-5" />
               </div>
-              <div className="space-y-0.5">
-                <h3 className="text-xs font-black uppercase tracking-wider text-amber-400">Offline Safe-Mode Active</h3>
-                <p className="text-[11px] text-slate-400 max-w-xl leading-relaxed">
-                  The application is currently unable to connect to the Cloud database (possibly due to network filters, VPNs, or browser adblock). 
-                  <strong> No action is required!</strong> We have automatically activated local persistent sandbox storage so you can request songs, vote, and run simulations seamlessly in your browser.
+              <div className="space-y-1">
+                <h3 className="text-xs sm:text-sm font-black tracking-wide text-amber-400">
+                  ระบบกำลังมีปัญหา ทีมงานกำลังแก้อยู่
+                </h3>
+                <p className="text-[11px] text-slate-300 max-w-xl leading-relaxed">
+                  ขออภัยในความไม่สะดวก ขณะนี้ไม่สามารถเชื่อมต่อฐานข้อมูลชั่วคราวได้ ทีมงานกำลังเร่งดำเนินการแก้ไขอยู่ครับ (ระหว่างนี้สามารถดูข้อมูลล่าสุดที่บันทึกไว้ในเครื่องได้ตามปกติ)
                 </p>
               </div>
             </div>
@@ -1581,7 +1653,7 @@ export default function App() {
               onClick={() => window.location.reload()}
               className="flex-shrink-0 bg-amber-500 text-slate-950 font-black text-[10px] uppercase tracking-wider px-3.5 py-2 rounded-xl hover:brightness-110 active:scale-97 transition cursor-pointer"
             >
-              🔄 Retry Connection
+              🔄 ลองโหลดใหม่อีกครั้ง
             </button>
           </motion.div>
         )}
@@ -2127,7 +2199,7 @@ export default function App() {
 
               {/* RIGHT COLUMN: CORE DASHBOARD SONGS FEED */}
               <div className={`lg:col-span-7 space-y-4 ${mobileDancerTab === 'playlist' ? 'block' : 'hidden lg:block'}`} id="voters-feed-dashboard">
-                <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 flex flex-col sm:flex-row gap-3 items-center justify-between">
+                <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 flex flex-col sm:flex-row gap-3 items-start sm:items-center justify-between">
                   <div>
                     <h3 className="text-sm font-black text-white flex items-center gap-1.5">
                       <TrendingUp className="w-4 h-4 text-yellow-400" />
@@ -2136,18 +2208,45 @@ export default function App() {
                     <p className="text-[11px] text-slate-450 mt-0.5">
                       ร่วมโหวตเพลงที่อยากเต้นให้อยู่ใน Playlist ได้ที่นี่ เพลงที่ขอจะมารวมกันตรงนี้นะจ๊ะ
                     </p>
+                    {!isRealtimeMode && lastSyncedAt && (
+                      <p className="text-[10px] text-slate-500 mt-1 flex items-center gap-1">
+                        <Clock className="w-3 h-3" />
+                        <span>อัปเดตล่าสุด {new Date(lastSyncedAt).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', second: '2-digit' })} • ซิงก์อัตโนมัติทุก 45 วิ</span>
+                      </p>
+                    )}
                   </div>
 
-                  {/* Search field */}
-                  <div className="relative w-full sm:w-52">
-                    <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-500" />
-                    <input
-                      type="text"
-                      value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder="Search title, artist..."
-                      className="w-full bg-slate-950 border border-slate-805 rounded-lg pl-8 pr-2.5 py-1 text-xs text-white placeholder-slate-600 transition outline-none"
-                    />
+                  {/* Sync & Search controls */}
+                  <div className="flex items-center gap-2 w-full sm:w-auto">
+                    {!isRealtimeMode && (
+                      <button
+                        type="button"
+                        onClick={refreshSongs}
+                        disabled={refreshCooldown > 0 || isRefreshing}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-bold transition whitespace-nowrap ${
+                          refreshCooldown > 0 || isRefreshing
+                            ? 'bg-slate-950/60 border-slate-850 text-slate-500 cursor-not-allowed'
+                            : 'bg-slate-950 border-slate-800 hover:border-brand-yellow/50 text-brand-yellow hover:text-white cursor-pointer'
+                        }`}
+                        title="ดึงผลโหวตล่าสุด (มี Cooldown 10 วินาทีเพื่อลดโหลดระบบ)"
+                        id="dancer-sync-votes-btn"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+                        <span>{isRefreshing ? 'กำลังซิงก์...' : refreshCooldown > 0 ? `รอ ${refreshCooldown}s` : 'อัปเดตผล'}</span>
+                      </button>
+                    )}
+
+                    {/* Search field */}
+                    <div className="relative flex-1 sm:w-48">
+                      <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-500" />
+                      <input
+                        type="text"
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                        placeholder="Search title, artist..."
+                        className="w-full bg-slate-950 border border-slate-805 rounded-lg pl-8 pr-2.5 py-1 text-xs text-white placeholder-slate-600 transition outline-none"
+                      />
+                    </div>
                   </div>
                 </div>
 

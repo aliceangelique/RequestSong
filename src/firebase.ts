@@ -1,6 +1,12 @@
 import { initializeApp, getApp, getApps } from 'firebase/app';
 import { getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect, getRedirectResult, signOut, signInAnonymously } from 'firebase/auth';
-import { initializeFirestore } from 'firebase/firestore';
+import {
+  initializeFirestore,
+  getFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  Firestore
+} from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
 // Safe checking if Firebase is fully provisioned inside AI Studio
@@ -30,12 +36,31 @@ const app = activeConfig
   ? (getApps().length === 0 ? initializeApp(activeConfig) : getApp())
   : null;
 
-// Initialize exports safely with experimentalForceLongPolling to handle proxy/iframe/sandbox WS blockers
-export const db = app
-  ? initializeFirestore(app, {
-      experimentalForceLongPolling: true,
-    }, activeConfig?.firestoreDatabaseId || '(default)')
-  : null;
+const databaseId = activeConfig?.firestoreDatabaseId || '(default)';
+
+// Initialize Firestore with persistent multi-tab IndexedDB cache + long-polling fallback
+// Persistent local cache dramatically reduces server read units on page refreshes/reopens.
+function createFirestoreInstance(): Firestore | null {
+  if (!app) return null;
+  try {
+    return initializeFirestore(
+      app,
+      {
+        experimentalForceLongPolling: true,
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager()
+        })
+      },
+      databaseId
+    );
+  } catch (err) {
+    // Fallback if Firestore was already initialized (e.g., during HMR)
+    console.warn('Firestore persistent cache init fallback:', err);
+    return getFirestore(app, databaseId);
+  }
+}
+
+export const db = createFirestoreInstance();
 export const auth = app ? getAuth(app) : null;
 export const googleProvider = new GoogleAuthProvider();
 
@@ -65,14 +90,13 @@ export interface FirestoreErrorInfo {
   };
 }
 
-/**
- * Global Firestore error handler that converts "Missing or insufficient permissions"
- * into a structured JSON string for automated diagnostics.
- */
-export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null): never {
+export function buildFirestoreErrorInfo(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): FirestoreErrorInfo {
   const errMessage = error instanceof Error ? error.message : String(error);
-  
-  const errInfo: FirestoreErrorInfo = {
+  return {
     error: errMessage,
     authInfo: {
       userId: auth?.currentUser?.uid || null,
@@ -88,8 +112,22 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
     operationType,
     path,
   };
+}
 
+/**
+ * Logs structured Firestore error info without throwing uncaught async errors
+ */
+export function logFirestoreError(error: unknown, operationType: OperationType, path: string | null): FirestoreErrorInfo {
+  const errInfo = buildFirestoreErrorInfo(error, operationType, path);
   console.error('Firestore Error captured: ', JSON.stringify(errInfo));
+  return errInfo;
+}
+
+/**
+ * Global Firestore error handler that converts errors into a structured JSON string
+ */
+export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null): never {
+  const errInfo = logFirestoreError(error, operationType, path);
   throw new Error(JSON.stringify(errInfo));
 }
 
