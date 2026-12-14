@@ -68,7 +68,11 @@ import {
   OperationType
 } from './firebase';
 import { SongRequest, DanceEvent, VoterInfo } from './types';
-import { useFirebaseSongs } from './hooks/useFirebaseSongs';
+import {
+  useFirebaseSongs,
+  notifyServerCacheSync,
+  notifyServerBootstrapInvalidate
+} from './hooks/useFirebaseSongs';
 import { isSongVotedByOtherAccountOnDevice } from './utils/deviceFingerprint';
 
 // Pre-seeded starter events to support historical and new play spaces
@@ -247,6 +251,11 @@ const isEventPast = (ev: DanceEvent) => {
 
 // Deduplicate initial settings/events fetch across React StrictMode double-mounts
 let inFlightBootstrapPromise: Promise<[PromiseSettledResult<any>, PromiseSettledResult<any>]> | null = null;
+let inFlightServerBootstrapPromise: Promise<{
+  activeEventId?: string;
+  isRequestPhaseLocked?: boolean;
+  events?: DanceEvent[];
+} | null> | null = null;
 
 export default function App() {
   // Authentication states
@@ -409,7 +418,10 @@ export default function App() {
     return organizerEmails.has(currentUser.email.toLowerCase());
   }, [currentUser]);
 
-  // Hook for Firebase/offline song requests and upvoting (10-minute Delta Sync across all views)
+  // Hook for song requests & voting: Dancer View reads Express Server RAM Cache (0 reads/user);
+  // Organizer View reads Firestore directly with full creatorEmail + trash via 10m Delta Sync.
+  const useServerCache = !(isAdmin && userRole === 'organizer');
+
   const {
     requests,
     trashedSongs,
@@ -432,7 +444,8 @@ export default function App() {
   } = useFirebaseSongs({
     currentUser,
     effectiveEventId,
-    eventsReady
+    eventsReady,
+    useServerCache
   });
 
   const connectionError = !!error || !!dbStatusError;
@@ -534,8 +547,8 @@ export default function App() {
         return;
       }
 
-      // Resume events & settings directly from localStorage cache if synced within the last 10 minutes
-      const SETTINGS_CACHE_TTL_MS = 10 * 60 * 1000;
+      // Resume events & settings directly from localStorage cache if synced within the last 2 minutes
+      const SETTINGS_CACHE_TTL_MS = 2 * 60 * 1000;
       const lastEventsSyncAt = Number(localStorage.getItem('rpd_settings_events_synced_at') || '0');
       const cachedEventsRaw = localStorage.getItem('rpd_offline_dance_events');
       if (cachedEventsRaw && lastEventsSyncAt > 0 && Date.now() - lastEventsSyncAt < SETTINGS_CACHE_TTL_MS) {
@@ -561,6 +574,52 @@ export default function App() {
         } catch {
           // Fall through to network fetch if cache is malformed
         }
+      }
+
+      // Primary path: read shared Server RAM Cache (/api/bootstrap) -> 0 Firestore reads per visitor
+      try {
+        if (!inFlightServerBootstrapPromise) {
+          inFlightServerBootstrapPromise = fetch('/api/bootstrap', { cache: 'no-store' })
+            .then(async (res) => {
+              if (!res.ok) return null;
+              return await res.json();
+            })
+            .catch(() => null)
+            .finally(() => {
+              setTimeout(() => {
+                inFlightServerBootstrapPromise = null;
+              }, 1500);
+            });
+        }
+
+        const serverBootstrap = await inFlightServerBootstrapPromise;
+        if (isCancelled) return;
+
+        if (serverBootstrap && Array.isArray(serverBootstrap.events) && serverBootstrap.events.length > 0) {
+          const serverActiveId = serverBootstrap.activeEventId || 'event_1';
+          const serverLock = Boolean(serverBootstrap.isRequestPhaseLocked);
+          const serverEvents = serverBootstrap.events;
+
+          localStorage.setItem('rpd_active_event_id', serverActiveId);
+          localStorage.setItem('rpd_request_phase_locked', String(serverLock));
+          localStorage.setItem('rpd_offline_dance_events', JSON.stringify(serverEvents));
+          localStorage.setItem('rpd_settings_events_synced_at', String(Date.now()));
+
+          setActiveEventId(serverActiveId);
+          setIsRequestPhaseLocked(serverLock);
+          setEvents(serverEvents);
+          setSelectedEventId((prev) => (prev && serverEvents.some((ev) => ev.id === prev) ? prev : serverEvents[0].id));
+          const upcoming = [...serverEvents].filter((ev) => !isEventPast(ev)).sort((a, b) => getEventStartMs(a) - getEventStartMs(b));
+          const initialDancerEventId = upcoming.length > 0
+            ? upcoming[0].id
+            : (serverEvents.some((e) => e.id === serverActiveId) ? serverActiveId : serverEvents[0].id);
+          setDancerSelectedEventId((prev) => (prev && serverEvents.some((e) => e.id === prev) ? prev : initialDancerEventId));
+          setDbStatusError(null);
+          setEventsReady(true);
+          return;
+        }
+      } catch {
+        // Fall through gracefully to direct Firestore bootstrap if /api/bootstrap is unavailable
       }
 
       if (!inFlightBootstrapPromise) {
@@ -781,6 +840,7 @@ export default function App() {
           updatedAt: serverTimestamp()
         }, { merge: true });
         localStorage.setItem('rpd_settings_events_synced_at', String(Date.now()));
+        notifyServerBootstrapInvalidate();
       } catch (err) {
         console.warn("Failed updating request phase in Firebase.", err);
         handleFirestoreError(err, OperationType.WRITE, 'settings/activeEvent');
@@ -852,6 +912,7 @@ export default function App() {
           updatedAt: serverTimestamp()
         });
         applyLocalStatusUpdate(requestId, newStatus);
+        notifyServerCacheSync(effectiveEventId);
       } catch (err) {
         console.error("Failed syncing online moderator state.", err);
         handleFirestoreError(err, OperationType.UPDATE, `songRequests/${requestId}`);
@@ -872,6 +933,7 @@ export default function App() {
           updatedAt: serverTimestamp()
         });
         applyLocalStatusUpdate(requestId, 'deleted');
+        notifyServerCacheSync(effectiveEventId);
         if (viewingVotersSong?.id === requestId) {
           setViewingVotersSong(null);
         }
@@ -902,6 +964,7 @@ export default function App() {
           await batch.commit();
         }
         applyLocalPurgeTrash(purgedIds);
+        notifyServerCacheSync(effectiveEventId);
         setShowTrashPanel(false);
       } catch (err) {
         console.error("Purge trash failed.", err);
@@ -934,6 +997,7 @@ export default function App() {
           await batch.commit();
         }
         applyLocalBulkSoftDelete(idsToSoftDelete);
+        notifyServerCacheSync(effectiveEventId, true);
       } catch (err) {
         console.error("Online wipe failed.", err);
         handleFirestoreError(err, OperationType.UPDATE, `songRequests/all`);
@@ -984,6 +1048,7 @@ export default function App() {
             voterDevices: []
           }))
         );
+        notifyServerCacheSync(effectiveEventId, true);
       } catch (err) {
         console.error("Online seed restore failed.", err);
         handleFirestoreError(err, OperationType.WRITE, `songRequests/all`);
@@ -1078,6 +1143,7 @@ export default function App() {
         }, { merge: true });
 
         await batch.commit();
+        notifyServerBootstrapInvalidate();
       } catch (err) {
         console.warn("Failed database transaction via Firebase.", err);
         handleFirestoreError(err, OperationType.WRITE, `danceEvents/${eventId}`);
@@ -1154,6 +1220,7 @@ export default function App() {
           time: combinedTime,
           instagramUrl: editEventInstagramUrl.trim() || ''
         });
+        notifyServerBootstrapInvalidate();
       } catch (err) {
         console.error("Failed to update event details in Firebase:", err);
         handleFirestoreError(err, OperationType.WRITE, `danceEvents/${editingEventId}`);
@@ -1204,6 +1271,7 @@ export default function App() {
           updatedAt: serverTimestamp()
         }, { merge: true });
         localStorage.setItem('rpd_settings_events_synced_at', String(Date.now()));
+        notifyServerBootstrapInvalidate();
       } catch (err) {
         console.warn("Failed updating active event state in Firebase, defaulting local.", err);
         handleFirestoreError(err, OperationType.WRITE, 'settings/activeEvent');
@@ -1267,6 +1335,8 @@ export default function App() {
             await batch.commit();
           }
         }
+        notifyServerBootstrapInvalidate();
+        notifyServerCacheSync(targetId, true);
       } catch (err) {
         console.error("Failed syncing deleted event to Firebase.", err);
         handleFirestoreError(err, OperationType.DELETE, `danceEvents/${targetId}`);
@@ -1644,7 +1714,7 @@ export default function App() {
                   ? 'bg-amber-950/40 text-amber-400 border border-amber-500/20' 
                   : 'bg-green-950/20 text-green-400 border border-green-500/10'
               }`}>
-                {connectionError ? 'ระบบขัดข้องชั่วคราว' : 'Auto Sync (10m)'}
+                {connectionError ? 'ระบบขัดข้องชั่วคราว' : userRole === 'organizer' ? 'Auto Sync (10m)' : 'Auto Sync (2m)'}
               </span>
             )}
           </span>
@@ -2381,7 +2451,7 @@ export default function App() {
                     {lastSyncedAt && (
                       <p className="text-[10px] text-slate-500 mt-1 flex items-center gap-1">
                         <Clock className="w-3 h-3" />
-                        <span>อัปเดตล่าสุด {new Date(lastSyncedAt).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', second: '2-digit' })} • ซิงก์อัตโนมัติทุก 10 นาที</span>
+                        <span>อัปเดตล่าสุด {new Date(lastSyncedAt).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', second: '2-digit' })} • ซิงก์อัตโนมัติทุก 2 นาที</span>
                       </p>
                     )}
                   </div>

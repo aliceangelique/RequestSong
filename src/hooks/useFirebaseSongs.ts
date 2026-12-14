@@ -36,6 +36,7 @@ interface UseFirebaseSongsProps {
   } | null;
   effectiveEventId: string;
   eventsReady: boolean;
+  useServerCache?: boolean;
 }
 
 interface CachedSongsPayload {
@@ -43,17 +44,55 @@ interface CachedSongsPayload {
   trashedSongs: SongRequest[];
   lastSyncMs: number;
   cachedAt: number;
+  fromServerCache?: boolean;
 }
 
-export const AUTO_SYNC_INTERVAL_MS = 10 * 60 * 1000; // 10 minutes system-wide background delta sync
-const CACHE_RELOAD_SKIP_MS = 2 * 60 * 1000; // Skip server read on rapid page reloads within 2 minutes
+export const AUTO_SYNC_INTERVAL_MS = 10 * 60 * 1000; // 10 minutes organizer direct delta sync
+export const SERVER_CACHE_AUTO_SYNC_INTERVAL_MS = 2 * 60 * 1000; // 2 minutes dancer server-RAM sync
+const CACHE_RELOAD_SKIP_MS = 2 * 60 * 1000; // Skip direct Firestore read on rapid reloads within 2 minutes
+const SERVER_CACHE_RELOAD_SKIP_MS = 30 * 1000; // Skip HTTP cache call on rapid reloads within 30s
 const CACHE_RESUME_MAX_AGE_MS = 2 * 60 * 60 * 1000; // Resume via Delta Sync instead of full read up to 2 hours
 const MANUAL_REFRESH_COOLDOWN_SEC = 10; // 10s cooldown on manual sync button
 const INITIAL_SONGS_LIMIT = 250;
 const DELTA_SONGS_LIMIT = 100;
 
-// Deduplicate concurrent initial fetches across StrictMode double-mounts
+interface ServerSongsResponse {
+  eventId: string;
+  songs: SongRequest[];
+  deletedIds?: string[];
+  lastSyncMs: number;
+  lastSyncedAt: number;
+  serverCached?: boolean;
+}
+
+// Deduplicate concurrent fetches across StrictMode double-mounts
 const inFlightEventFetches = new Map<string, Promise<SongRequest[]>>();
+const inFlightServerSongsFetches = new Map<string, Promise<ServerSongsResponse>>();
+
+export function notifyServerCacheSync(eventId?: string, forceReload = false): void {
+  if (typeof fetch === 'undefined') return;
+  fetch('/api/cache/sync', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      ...(eventId ? { eventId } : {}),
+      ...(forceReload ? { forceReload: true } : {})
+    })
+  }).catch(() => {
+    // Non-blocking best-effort cache ping
+  });
+}
+
+export function notifyServerBootstrapInvalidate(): void {
+  if (typeof fetch === 'undefined') return;
+  fetch('/api/cache/invalidate-bootstrap', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}'
+  }).catch(() => {
+    // Non-blocking best-effort cache ping
+  });
+}
 
 function mapDocToSongRequest(id: string, data: Record<string, any>): SongRequest {
   return {
@@ -108,7 +147,8 @@ function readCachedSongsPayload(eventId: string): CachedSongsPayload | null {
             ? parsed.trashedSongs.filter((s: SongRequest) => s.status === 'deleted')
             : [],
           lastSyncMs: typeof parsed.lastSyncMs === 'number' ? parsed.lastSyncMs : 0,
-          cachedAt: typeof parsed.cachedAt === 'number' ? parsed.cachedAt : 0
+          cachedAt: typeof parsed.cachedAt === 'number' ? parsed.cachedAt : 0,
+          fromServerCache: Boolean(parsed.fromServerCache)
         };
       }
     }
@@ -122,7 +162,8 @@ function readCachedSongsPayload(eventId: string): CachedSongsPayload | null {
           songs: parsedLegacy.filter((s: SongRequest) => s.status !== 'deleted'),
           trashedSongs: [],
           lastSyncMs: 0,
-          cachedAt: 0
+          cachedAt: 0,
+          fromServerCache: false
         };
       }
     }
@@ -137,14 +178,16 @@ function writeCachedSongsPayload(
   songs: SongRequest[],
   trashedSongs: SongRequest[],
   lastSyncMs: number,
-  cachedAt: number
+  cachedAt: number,
+  fromServerCache = false
 ): void {
   try {
     const payload: CachedSongsPayload = {
       songs: songs.filter((s) => s.status !== 'deleted'),
       trashedSongs: trashedSongs.filter((s) => s.status === 'deleted'),
       lastSyncMs,
-      cachedAt
+      cachedAt,
+      fromServerCache
     };
     localStorage.setItem(getCacheKey(eventId), JSON.stringify(payload));
   } catch {
@@ -155,7 +198,8 @@ function writeCachedSongsPayload(
 export function useFirebaseSongs({
   currentUser,
   effectiveEventId,
-  eventsReady
+  eventsReady,
+  useServerCache = true
 }: UseFirebaseSongsProps) {
   const initialCache = effectiveEventId ? readCachedSongsPayload(effectiveEventId) : null;
 
@@ -203,10 +247,17 @@ export function useFirebaseSongs({
   }, [refreshCooldown]);
 
   const persistSnapshot = useCallback(
-    (eventId: string, activeList: SongRequest[], deletedList: SongRequest[], syncMs: number, syncedAt: number) => {
-      writeCachedSongsPayload(eventId, activeList, deletedList, syncMs, syncedAt);
+    (
+      eventId: string,
+      activeList: SongRequest[],
+      deletedList: SongRequest[],
+      syncMs: number,
+      syncedAt: number,
+      fromServerCache = useServerCache
+    ) => {
+      writeCachedSongsPayload(eventId, activeList, deletedList, syncMs, syncedAt, fromServerCache);
     },
-    []
+    [useServerCache]
   );
 
   // Full initial load for an event (used ONLY when no valid local cache exists or cache expired)
@@ -273,7 +324,7 @@ export function useFirebaseSongs({
 
       setRequests(activeList);
       setTrashedSongs(deletedList);
-      persistSnapshot(targetEventId, activeList, deletedList, resolvedSyncMs, now);
+      persistSnapshot(targetEventId, activeList, deletedList, resolvedSyncMs, now, false);
       setLastSyncedAt(now);
       setError(null);
       setLoading(false);
@@ -349,7 +400,7 @@ export function useFirebaseSongs({
       }
 
       // Always update cachedAt & lastSyncMs so page refreshes know we synced recently
-      persistSnapshot(targetEventId, nextActive, nextTrashed, lastSyncMsRef.current, now);
+      persistSnapshot(targetEventId, nextActive, nextTrashed, lastSyncMsRef.current, now, false);
       setLastSyncedAt(now);
       setError(null);
       setLoading(false);
@@ -360,13 +411,66 @@ export function useFirebaseSongs({
     }
   }, [persistSnapshot]);
 
+  // Server RAM Cache Fetch for Dancer View (0 Firestore reads per dancer!) with graceful direct fallback
+  const fetchSongsFromServerCache = useCallback(async (targetEventId: string) => {
+    try {
+      let promise = inFlightServerSongsFetches.get(targetEventId);
+      if (!promise) {
+        promise = fetch(`/api/songs?eventId=${encodeURIComponent(targetEventId)}`, {
+          cache: 'no-store'
+        }).then(async (res) => {
+          if (!res.ok) {
+            throw new Error(`Server cache returned HTTP ${res.status}`);
+          }
+          return (await res.json()) as ServerSongsResponse;
+        });
+        inFlightServerSongsFetches.set(targetEventId, promise);
+      }
+
+      const payload = await promise;
+      inFlightServerSongsFetches.delete(targetEventId);
+
+      if (activeEventRef.current !== targetEventId) return;
+
+      const activeList = Array.isArray(payload.songs)
+        ? payload.songs.filter((s) => s.status !== 'deleted')
+        : [];
+      const now = Date.now();
+      const resolvedSyncMs = typeof payload.lastSyncMs === 'number' && payload.lastSyncMs > 0
+        ? payload.lastSyncMs
+        : now;
+
+      lastSyncMsRef.current = resolvedSyncMs;
+      lastSyncedAtRef.current = now;
+      hasLoadedInitialRef.current = true;
+
+      setRequests(activeList);
+      setTrashedSongs([]);
+      persistSnapshot(targetEventId, activeList, [], resolvedSyncMs, now, true);
+      setLastSyncedAt(now);
+      setError(null);
+      setLoading(false);
+    } catch (err) {
+      inFlightServerSongsFetches.delete(targetEventId);
+      if (activeEventRef.current !== targetEventId) return;
+      console.warn('[client] Server cache /api/songs unavailable, falling back to Firestore:', err);
+      if (!hasLoadedInitialRef.current) {
+        await fetchInitialSongsForEvent(targetEventId);
+      } else {
+        await runDeltaSync(targetEventId);
+      }
+    }
+  }, [fetchInitialSongsForEvent, persistSnapshot, runDeltaSync]);
+
   // Manual refresh exposed to UI (rate-limited with 10s cooldown)
   const refreshSongs = useCallback(async () => {
     if (!eventsReady || !effectiveEventId || refreshCooldown > 0 || isRefreshing) return;
     setIsRefreshing(true);
     setRefreshCooldown(MANUAL_REFRESH_COOLDOWN_SEC);
     try {
-      if (!hasLoadedInitialRef.current) {
+      if (useServerCache) {
+        await fetchSongsFromServerCache(effectiveEventId);
+      } else if (!hasLoadedInitialRef.current) {
         await fetchInitialSongsForEvent(effectiveEventId);
       } else {
         await runDeltaSync(effectiveEventId);
@@ -374,9 +478,10 @@ export function useFirebaseSongs({
     } finally {
       setIsRefreshing(false);
     }
-  }, [eventsReady, effectiveEventId, refreshCooldown, isRefreshing, fetchInitialSongsForEvent, runDeltaSync]);
+  }, [eventsReady, effectiveEventId, refreshCooldown, isRefreshing, useServerCache, fetchSongsFromServerCache, fetchInitialSongsForEvent, runDeltaSync]);
 
-  // Primary Data Sync Effect — NO continuous onSnapshot! Uses Local Cache Resume + 10-minute Delta Sync across entire app.
+  // Primary Data Sync Effect — Dancer View reads Express Server RAM Cache (2m auto-sync);
+  // Organizer View reads Firestore directly with full creatorEmail + trash via 10m Delta Sync.
   useEffect(() => {
     if (!eventsReady || !effectiveEventId) return;
 
@@ -388,13 +493,62 @@ export function useFirebaseSongs({
 
     const cached = readCachedSongsPayload(effectiveEventId);
     const cacheAgeMs = cached?.cachedAt ? Date.now() - cached.cachedAt : Infinity;
-    const canResumeFromCache =
+
+    if (useServerCache) {
+      if (cached && cached.songs.length > 0) {
+        setRequests(cached.songs);
+        setTrashedSongs([]);
+        setLastSyncedAt(cached.cachedAt || null);
+        lastSyncedAtRef.current = cached.cachedAt || 0;
+        lastSyncMsRef.current = cached.lastSyncMs || 0;
+        hasLoadedInitialRef.current = cached.lastSyncMs > 0;
+        setLoading(false);
+      } else {
+        setLoading(true);
+      }
+
+      // On rapid page reloads (< 30s), reuse local cache; otherwise pull fresh RAM snapshot from /api/songs
+      if (!(cached && cached.songs.length > 0 && cacheAgeMs < SERVER_CACHE_RELOAD_SKIP_MS)) {
+        fetchSongsFromServerCache(effectiveEventId);
+      }
+
+      const intervalId = setInterval(() => {
+        if (document.visibilityState === 'visible') {
+          const elapsed = lastSyncedAtRef.current
+            ? Date.now() - lastSyncedAtRef.current
+            : SERVER_CACHE_AUTO_SYNC_INTERVAL_MS;
+          if (elapsed >= SERVER_CACHE_AUTO_SYNC_INTERVAL_MS - 5000) {
+            fetchSongsFromServerCache(effectiveEventId);
+          }
+        }
+      }, SERVER_CACHE_AUTO_SYNC_INTERVAL_MS);
+
+      const handleVisibilityChange = () => {
+        if (document.visibilityState === 'visible') {
+          const elapsed = lastSyncedAtRef.current
+            ? Date.now() - lastSyncedAtRef.current
+            : SERVER_CACHE_AUTO_SYNC_INTERVAL_MS;
+          if (elapsed >= SERVER_CACHE_AUTO_SYNC_INTERVAL_MS) {
+            fetchSongsFromServerCache(effectiveEventId);
+          }
+        }
+      };
+
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+      return () => {
+        clearInterval(intervalId);
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      };
+    }
+
+    // Organizer Direct Mode: requires full non-stripped records (creatorEmail + trashedSongs)
+    const canResumeOrganizerCache =
       Boolean(cached) &&
+      !cached?.fromServerCache &&
       (cached?.lastSyncMs || 0) > 0 &&
       cacheAgeMs < CACHE_RESUME_MAX_AGE_MS;
 
-    if (canResumeFromCache && cached) {
-      // Hydrate immediately from localStorage so page reloads don't re-read the entire collection
+    if (canResumeOrganizerCache && cached) {
       hasLoadedInitialRef.current = true;
       lastSyncMsRef.current = cached.lastSyncMs;
       lastSyncedAtRef.current = cached.cachedAt;
@@ -404,7 +558,6 @@ export function useFirebaseSongs({
       setError(null);
       setLoading(false);
 
-      // If reloaded within 2 minutes, skip server read completely; otherwise do a tiny Delta Sync
       if (cacheAgeMs >= CACHE_RELOAD_SKIP_MS) {
         runDeltaSync(effectiveEventId);
       }
@@ -414,7 +567,7 @@ export function useFirebaseSongs({
       fetchInitialSongsForEvent(effectiveEventId);
     }
 
-    // System-wide background Delta Sync every 10 minutes while tab is visible
+    // Organizer background Delta Sync every 10 minutes while tab is visible
     const intervalId = setInterval(() => {
       if (document.visibilityState === 'visible' && hasLoadedInitialRef.current) {
         const elapsed = lastSyncedAtRef.current ? Date.now() - lastSyncedAtRef.current : AUTO_SYNC_INTERVAL_MS;
@@ -439,7 +592,7 @@ export function useFirebaseSongs({
       clearInterval(intervalId);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [eventsReady, effectiveEventId, fetchInitialSongsForEvent, runDeltaSync]);
+  }, [eventsReady, effectiveEventId, useServerCache, fetchSongsFromServerCache, fetchInitialSongsForEvent, runDeltaSync]);
 
   // On-demand subcollection voter loader for Organizer inspection modal / By-Voter manual load
   const fetchSongVoters = useCallback(async (songId: string): Promise<VoterInfo[]> => {
@@ -624,6 +777,7 @@ export function useFirebaseSongs({
       try {
         await batch.commit();
         recordDeviceVote(requestId, currentUser.uid, currentUser.displayName);
+        notifyServerCacheSync(effectiveEventId);
 
         setRequests((prev) => {
           const next = prev.map((r) => {
@@ -692,6 +846,7 @@ export function useFirebaseSongs({
       try {
         await batch.commit();
         removeDeviceVote(requestId, currentUser.uid);
+        notifyServerCacheSync(effectiveEventId);
 
         setRequests((prev) => {
           const next = prev.map((r) => {
@@ -806,6 +961,7 @@ export function useFirebaseSongs({
       try {
         await batch.commit();
         recordDeviceVote(requestId, currentUser.uid, currentUser.displayName);
+        notifyServerCacheSync(effectiveEventId);
 
         const localSong: SongRequest = {
           id: requestId,
