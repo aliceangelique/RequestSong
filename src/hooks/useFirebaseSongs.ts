@@ -11,7 +11,6 @@ import {
   where,
   limit,
   getDocs,
-  onSnapshot,
   Timestamp
 } from 'firebase/firestore';
 import {
@@ -37,13 +36,20 @@ interface UseFirebaseSongsProps {
   } | null;
   effectiveEventId: string;
   eventsReady: boolean;
-  isRealtimeMode: boolean;
 }
 
-const DANCER_DELTA_INTERVAL_MS = 45000; // 45s delayed background delta sync
+interface CachedSongsPayload {
+  songs: SongRequest[];
+  trashedSongs: SongRequest[];
+  lastSyncMs: number;
+  cachedAt: number;
+}
+
+export const AUTO_SYNC_INTERVAL_MS = 10 * 60 * 1000; // 10 minutes system-wide background delta sync
+const CACHE_RELOAD_SKIP_MS = 2 * 60 * 1000; // Skip server read on rapid page reloads within 2 minutes
+const CACHE_RESUME_MAX_AGE_MS = 2 * 60 * 60 * 1000; // Resume via Delta Sync instead of full read up to 2 hours
 const MANUAL_REFRESH_COOLDOWN_SEC = 10; // 10s cooldown on manual sync button
 const INITIAL_SONGS_LIMIT = 250;
-const ORGANIZER_SONGS_LIMIT = 300;
 const DELTA_SONGS_LIMIT = 100;
 
 // Deduplicate concurrent initial fetches across StrictMode double-mounts
@@ -72,31 +78,75 @@ function mapDocToSongRequest(id: string, data: Record<string, any>): SongRequest
   };
 }
 
-function getDocMillis(ts: any): number {
+// Round UP sub-millisecond Firestore nanoseconds so `updatedAt > Timestamp.fromMillis(cursor)`
+// strictly skips already-seen documents instead of re-fetching them on every delta sync.
+function getDocCursorMillis(ts: any): number {
   if (!ts) return 0;
+  if (typeof ts?.seconds === 'number') {
+    const nanos = typeof ts.nanoseconds === 'number' ? ts.nanoseconds : 0;
+    const baseMs = ts.seconds * 1000 + Math.floor(nanos / 1_000_000);
+    return nanos % 1_000_000 > 0 ? baseMs + 1 : baseMs;
+  }
   if (typeof ts?.toMillis === 'function') return ts.toMillis();
-  if (typeof ts?.seconds === 'number') return ts.seconds * 1000;
   if (typeof ts === 'number') return ts;
   return 0;
 }
 
-function readCachedSongs(eventId: string): SongRequest[] {
-  try {
-    const raw = localStorage.getItem(`rpd_cached_songs_${eventId}`);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((s) => s.status !== 'deleted') : [];
-  } catch {
-    return [];
-  }
+function getCacheKey(eventId: string): string {
+  return `rpd_cached_songs_v2_${eventId}`;
 }
 
-function writeCachedSongs(eventId: string, list: SongRequest[]): void {
+function readCachedSongsPayload(eventId: string): CachedSongsPayload | null {
   try {
-    localStorage.setItem(
-      `rpd_cached_songs_${eventId}`,
-      JSON.stringify(list.filter((s) => s.status !== 'deleted'))
-    );
+    const rawV2 = localStorage.getItem(getCacheKey(eventId));
+    if (rawV2) {
+      const parsed = JSON.parse(rawV2);
+      if (parsed && Array.isArray(parsed.songs)) {
+        return {
+          songs: parsed.songs.filter((s: SongRequest) => s.status !== 'deleted'),
+          trashedSongs: Array.isArray(parsed.trashedSongs)
+            ? parsed.trashedSongs.filter((s: SongRequest) => s.status === 'deleted')
+            : [],
+          lastSyncMs: typeof parsed.lastSyncMs === 'number' ? parsed.lastSyncMs : 0,
+          cachedAt: typeof parsed.cachedAt === 'number' ? parsed.cachedAt : 0
+        };
+      }
+    }
+
+    // Legacy fallback (display immediately while fetching initial sync)
+    const rawLegacy = localStorage.getItem(`rpd_cached_songs_${eventId}`);
+    if (rawLegacy) {
+      const parsedLegacy = JSON.parse(rawLegacy);
+      if (Array.isArray(parsedLegacy)) {
+        return {
+          songs: parsedLegacy.filter((s: SongRequest) => s.status !== 'deleted'),
+          trashedSongs: [],
+          lastSyncMs: 0,
+          cachedAt: 0
+        };
+      }
+    }
+  } catch {
+    // Ignore malformed localStorage cache
+  }
+  return null;
+}
+
+function writeCachedSongsPayload(
+  eventId: string,
+  songs: SongRequest[],
+  trashedSongs: SongRequest[],
+  lastSyncMs: number,
+  cachedAt: number
+): void {
+  try {
+    const payload: CachedSongsPayload = {
+      songs: songs.filter((s) => s.status !== 'deleted'),
+      trashedSongs: trashedSongs.filter((s) => s.status === 'deleted'),
+      lastSyncMs,
+      cachedAt
+    };
+    localStorage.setItem(getCacheKey(eventId), JSON.stringify(payload));
   } catch {
     // Ignore quota exceeded in localStorage
   }
@@ -105,23 +155,30 @@ function writeCachedSongs(eventId: string, list: SongRequest[]): void {
 export function useFirebaseSongs({
   currentUser,
   effectiveEventId,
-  eventsReady,
-  isRealtimeMode
+  eventsReady
 }: UseFirebaseSongsProps) {
-  const [requests, setRequests] = useState<SongRequest[]>(() =>
-    effectiveEventId ? readCachedSongs(effectiveEventId) : []
-  );
-  const [trashedSongs, setTrashedSongs] = useState<SongRequest[]>([]);
-  const [loading, setLoading] = useState<boolean>(true);
+  const initialCache = effectiveEventId ? readCachedSongsPayload(effectiveEventId) : null;
+
+  const [requests, setRequests] = useState<SongRequest[]>(() => initialCache?.songs || []);
+  const [trashedSongs, setTrashedSongs] = useState<SongRequest[]>(() => initialCache?.trashedSongs || []);
+  const [loading, setLoading] = useState<boolean>(() => !initialCache || initialCache.songs.length === 0);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
-  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(() =>
+    initialCache?.cachedAt ? initialCache.cachedAt : null
+  );
   const [refreshCooldown, setRefreshCooldown] = useState<number>(0);
 
-  // Track max server updatedAt seen for current event to enable 0-waste delta queries
-  const lastSyncMsRef = useRef<number>(0);
-  const lastSyncedAtRef = useRef<number>(0);
-  const hasLoadedInitialRef = useRef<boolean>(false);
+  // Refs for latest state & sync cursors
+  const requestsRef = useRef<SongRequest[]>(requests);
+  requestsRef.current = requests;
+  const trashedRef = useRef<SongRequest[]>(trashedSongs);
+  trashedRef.current = trashedSongs;
+  const lastSyncMsRef = useRef<number>(initialCache?.lastSyncMs || 0);
+  const lastSyncedAtRef = useRef<number>(initialCache?.cachedAt || 0);
+  const hasLoadedInitialRef = useRef<boolean>(
+    Boolean(initialCache && initialCache.lastSyncMs > 0)
+  );
   const activeEventRef = useRef<string>(effectiveEventId);
   activeEventRef.current = effectiveEventId;
 
@@ -145,7 +202,14 @@ export function useFirebaseSongs({
     return () => clearInterval(timer);
   }, [refreshCooldown]);
 
-  // Helper: full load for an event (used once on mount / event switch for Dancer View)
+  const persistSnapshot = useCallback(
+    (eventId: string, activeList: SongRequest[], deletedList: SongRequest[], syncMs: number, syncedAt: number) => {
+      writeCachedSongsPayload(eventId, activeList, deletedList, syncMs, syncedAt);
+    },
+    []
+  );
+
+  // Full initial load for an event (used ONLY when no valid local cache exists or cache expired)
   const fetchInitialSongsForEvent = useCallback(async (targetEventId: string) => {
     if (!isFirebaseConfigured || !db) {
       setError('Firebase is not configured or initialized.');
@@ -153,19 +217,20 @@ export function useFirebaseSongs({
       return;
     }
 
-    const cached = readCachedSongs(targetEventId);
-    if (cached.length > 0) {
-      setRequests(cached);
+    const cached = readCachedSongsPayload(targetEventId);
+    if (cached && (cached.songs.length > 0 || cached.trashedSongs.length > 0)) {
+      setRequests(cached.songs);
+      setTrashedSongs(cached.trashedSongs);
     }
 
-    setLoading(cached.length === 0);
+    setLoading(!cached || cached.songs.length === 0);
 
     try {
       let promise = inFlightEventFetches.get(targetEventId);
       if (!promise) {
-        const requestsRef = collection(db, 'songRequests');
+        const requestsCollection = collection(db, 'songRequests');
         const q = query(
-          requestsRef,
+          requestsCollection,
           where('eventId', '==', targetEventId),
           limit(INITIAL_SONGS_LIMIT)
         );
@@ -190,7 +255,7 @@ export function useFirebaseSongs({
       const deletedList: SongRequest[] = [];
 
       allDocs.forEach((item) => {
-        const ms = getDocMillis(item.updatedAt);
+        const ms = getDocCursorMillis(item.updatedAt);
         if (ms > maxUpdated) maxUpdated = ms;
         if (item.status === 'deleted') {
           deletedList.push(item);
@@ -199,14 +264,16 @@ export function useFirebaseSongs({
         }
       });
 
-      lastSyncMsRef.current = maxUpdated > 0 ? maxUpdated : Date.now() - 2000;
+      const resolvedSyncMs = maxUpdated > 0 ? maxUpdated : Date.now();
+      const now = Date.now();
+
+      lastSyncMsRef.current = resolvedSyncMs;
+      lastSyncedAtRef.current = now;
       hasLoadedInitialRef.current = true;
 
-      const now = Date.now();
-      lastSyncedAtRef.current = now;
       setRequests(activeList);
       setTrashedSongs(deletedList);
-      writeCachedSongs(targetEventId, activeList);
+      persistSnapshot(targetEventId, activeList, deletedList, resolvedSyncMs, now);
       setLastSyncedAt(now);
       setError(null);
       setLoading(false);
@@ -217,18 +284,18 @@ export function useFirebaseSongs({
       setError(err?.message || String(err));
       setLoading(false);
     }
-  }, []);
+  }, [persistSnapshot]);
 
-  // Helper: Delta Sync (fetches only docs updated since lastSyncMsRef, including soft-deleted tombstones)
+  // Delta Sync: fetches ONLY docs with updatedAt strictly > lastSyncMsRef (zero duplicate re-downloads!)
   const runDeltaSync = useCallback(async (targetEventId: string) => {
     if (!isFirebaseConfigured || !db || !hasLoadedInitialRef.current) return;
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
 
     try {
-      const sinceTs = Timestamp.fromMillis(Math.max(0, lastSyncMsRef.current - 1500));
-      const requestsRef = collection(db, 'songRequests');
+      const sinceTs = Timestamp.fromMillis(Math.max(0, lastSyncMsRef.current));
+      const requestsCollection = collection(db, 'songRequests');
       const deltaQuery = query(
-        requestsRef,
+        requestsCollection,
         where('updatedAt', '>', sinceTs),
         limit(DELTA_SONGS_LIMIT)
       );
@@ -241,7 +308,7 @@ export function useFirebaseSongs({
 
       snapshot.forEach((docSnap) => {
         const mapped = mapDocToSongRequest(docSnap.id, docSnap.data());
-        const ms = getDocMillis(mapped.updatedAt);
+        const ms = getDocCursorMillis(mapped.updatedAt);
         if (ms > maxUpdated) maxUpdated = ms;
         if ((mapped.eventId || 'event_1') === targetEventId) {
           changedForEvent.push(mapped);
@@ -252,49 +319,50 @@ export function useFirebaseSongs({
         lastSyncMsRef.current = maxUpdated;
       }
 
-      if (changedForEvent.length > 0) {
-        setRequests((prev) => {
-          const map = new Map<string, SongRequest>();
-          prev.forEach((item) => map.set(item.id, item));
-          changedForEvent.forEach((updated) => {
-            if (updated.status === 'deleted') {
-              map.delete(updated.id);
-            } else {
-              map.set(updated.id, updated);
-            }
-          });
-          const merged = Array.from(map.values());
-          writeCachedSongs(targetEventId, merged);
-          return merged;
-        });
-
-        setTrashedSongs((prev) => {
-          const map = new Map<string, SongRequest>();
-          prev.forEach((item) => map.set(item.id, item));
-          changedForEvent.forEach((updated) => {
-            if (updated.status === 'deleted') {
-              map.set(updated.id, updated);
-            } else {
-              map.delete(updated.id);
-            }
-          });
-          return Array.from(map.values());
-        });
-      }
-
       const now = Date.now();
       lastSyncedAtRef.current = now;
+
+      let nextActive = requestsRef.current;
+      let nextTrashed = trashedRef.current;
+
+      if (changedForEvent.length > 0) {
+        const activeMap = new Map<string, SongRequest>();
+        nextActive.forEach((item) => activeMap.set(item.id, item));
+
+        const trashMap = new Map<string, SongRequest>();
+        nextTrashed.forEach((item) => trashMap.set(item.id, item));
+
+        changedForEvent.forEach((updated) => {
+          if (updated.status === 'deleted') {
+            activeMap.delete(updated.id);
+            trashMap.set(updated.id, updated);
+          } else {
+            activeMap.set(updated.id, updated);
+            trashMap.delete(updated.id);
+          }
+        });
+
+        nextActive = Array.from(activeMap.values());
+        nextTrashed = Array.from(trashMap.values());
+        setRequests(nextActive);
+        setTrashedSongs(nextTrashed);
+      }
+
+      // Always update cachedAt & lastSyncMs so page refreshes know we synced recently
+      persistSnapshot(targetEventId, nextActive, nextTrashed, lastSyncMsRef.current, now);
       setLastSyncedAt(now);
       setError(null);
+      setLoading(false);
     } catch (err: any) {
       logFirestoreError(err, OperationType.LIST, `songRequests/delta?eventId=${targetEventId}`);
       setError(err?.message || String(err));
+      setLoading(false);
     }
-  }, []);
+  }, [persistSnapshot]);
 
   // Manual refresh exposed to UI (rate-limited with 10s cooldown)
   const refreshSongs = useCallback(async () => {
-    if (!eventsReady || isRealtimeMode || refreshCooldown > 0 || isRefreshing) return;
+    if (!eventsReady || !effectiveEventId || refreshCooldown > 0 || isRefreshing) return;
     setIsRefreshing(true);
     setRefreshCooldown(MANUAL_REFRESH_COOLDOWN_SEC);
     try {
@@ -306,9 +374,9 @@ export function useFirebaseSongs({
     } finally {
       setIsRefreshing(false);
     }
-  }, [eventsReady, isRealtimeMode, refreshCooldown, isRefreshing, effectiveEventId, fetchInitialSongsForEvent, runDeltaSync]);
+  }, [eventsReady, effectiveEventId, refreshCooldown, isRefreshing, fetchInitialSongsForEvent, runDeltaSync]);
 
-  // 1. Primary Data Sync Effect — waits until eventsReady so we don't double-query on startup!
+  // Primary Data Sync Effect — NO continuous onSnapshot! Uses Local Cache Resume + 10-minute Delta Sync across entire app.
   useEffect(() => {
     if (!eventsReady || !effectiveEventId) return;
 
@@ -318,67 +386,48 @@ export function useFirebaseSongs({
       return;
     }
 
-    hasLoadedInitialRef.current = false;
-    lastSyncMsRef.current = 0;
+    const cached = readCachedSongsPayload(effectiveEventId);
+    const cacheAgeMs = cached?.cachedAt ? Date.now() - cached.cachedAt : Infinity;
+    const canResumeFromCache =
+      Boolean(cached) &&
+      (cached?.lastSyncMs || 0) > 0 &&
+      cacheAgeMs < CACHE_RESUME_MAX_AGE_MS;
 
-    // ORGANIZER MODE: Real-time onSnapshot (only 1-2 admin devices)
-    if (isRealtimeMode) {
-      setLoading(true);
-      const requestsRef = collection(db, 'songRequests');
-      const q = query(
-        requestsRef,
-        where('eventId', '==', effectiveEventId),
-        limit(ORGANIZER_SONGS_LIMIT)
-      );
+    if (canResumeFromCache && cached) {
+      // Hydrate immediately from localStorage so page reloads don't re-read the entire collection
+      hasLoadedInitialRef.current = true;
+      lastSyncMsRef.current = cached.lastSyncMs;
+      lastSyncedAtRef.current = cached.cachedAt;
+      setRequests(cached.songs);
+      setTrashedSongs(cached.trashedSongs);
+      setLastSyncedAt(cached.cachedAt);
+      setError(null);
+      setLoading(false);
 
-      const unsubscribe = onSnapshot(
-        q,
-        (snapshot) => {
-          const activeList: SongRequest[] = [];
-          const deletedList: SongRequest[] = [];
-          snapshot.forEach((docSnap) => {
-            const mapped = mapDocToSongRequest(docSnap.id, docSnap.data());
-            if (mapped.status === 'deleted') {
-              deletedList.push(mapped);
-            } else {
-              activeList.push(mapped);
-            }
-          });
-
-          const now = Date.now();
-          lastSyncedAtRef.current = now;
-          setRequests(activeList);
-          setTrashedSongs(deletedList);
-          writeCachedSongs(effectiveEventId, activeList);
-          setLastSyncedAt(now);
-          setError(null);
-          setLoading(false);
-        },
-        (err) => {
-          logFirestoreError(err, OperationType.LIST, `songRequests?eventId=${effectiveEventId}`);
-          const cached = readCachedSongs(effectiveEventId);
-          if (cached.length > 0) setRequests(cached);
-          setError(err.message);
-          setLoading(false);
-        }
-      );
-
-      return () => unsubscribe();
-    }
-
-    // DANCER MODE: Load once + Delayed Delta Sync every 45s (only while tab is visible)
-    fetchInitialSongsForEvent(effectiveEventId);
-
-    const intervalId = setInterval(() => {
-      if (document.visibilityState === 'visible') {
+      // If reloaded within 2 minutes, skip server read completely; otherwise do a tiny Delta Sync
+      if (cacheAgeMs >= CACHE_RELOAD_SKIP_MS) {
         runDeltaSync(effectiveEventId);
       }
-    }, DANCER_DELTA_INTERVAL_MS);
+    } else {
+      hasLoadedInitialRef.current = false;
+      lastSyncMsRef.current = 0;
+      fetchInitialSongsForEvent(effectiveEventId);
+    }
+
+    // System-wide background Delta Sync every 10 minutes while tab is visible
+    const intervalId = setInterval(() => {
+      if (document.visibilityState === 'visible' && hasLoadedInitialRef.current) {
+        const elapsed = lastSyncedAtRef.current ? Date.now() - lastSyncedAtRef.current : AUTO_SYNC_INTERVAL_MS;
+        if (elapsed >= AUTO_SYNC_INTERVAL_MS - 5000) {
+          runDeltaSync(effectiveEventId);
+        }
+      }
+    }, AUTO_SYNC_INTERVAL_MS);
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible' && hasLoadedInitialRef.current) {
-        const elapsed = lastSyncedAtRef.current ? Date.now() - lastSyncedAtRef.current : DANCER_DELTA_INTERVAL_MS;
-        if (elapsed >= DANCER_DELTA_INTERVAL_MS) {
+        const elapsed = lastSyncedAtRef.current ? Date.now() - lastSyncedAtRef.current : AUTO_SYNC_INTERVAL_MS;
+        if (elapsed >= AUTO_SYNC_INTERVAL_MS) {
           runDeltaSync(effectiveEventId);
         }
       }
@@ -390,29 +439,130 @@ export function useFirebaseSongs({
       clearInterval(intervalId);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [eventsReady, effectiveEventId, isRealtimeMode, fetchInitialSongsForEvent, runDeltaSync]);
+  }, [eventsReady, effectiveEventId, fetchInitialSongsForEvent, runDeltaSync]);
 
-  // On-demand subcollection voter loader for Organizer inspection modal / By-Voter view
+  // On-demand subcollection voter loader for Organizer inspection modal / By-Voter manual load
   const fetchSongVoters = useCallback(async (songId: string): Promise<VoterInfo[]> => {
     if (!db || !isFirebaseConfigured) return [];
-    try {
-      const votesRef = collection(db, 'songRequests', songId, 'votes');
-      const snap = await getDocs(query(votesRef, limit(250)));
-      const voters: VoterInfo[] = [];
-      snap.forEach((d) => {
-        const data = d.data();
-        voters.push({
-          uid: data.voterId || d.id,
-          displayName: data.voterName || 'Anonymous Dancer',
-          deviceId: data.deviceId || undefined
-        });
+    const votesRef = collection(db, 'songRequests', songId, 'votes');
+    const snap = await getDocs(query(votesRef, limit(250)));
+    const voters: VoterInfo[] = [];
+    snap.forEach((d) => {
+      const data = d.data();
+      voters.push({
+        uid: data.voterId || d.id,
+        displayName: data.voterName || 'Anonymous Dancer',
+        deviceId: data.deviceId || undefined
       });
-      return voters;
-    } catch (err) {
-      logFirestoreError(err, OperationType.LIST, `songRequests/${songId}/votes`);
-      return [];
-    }
+    });
+    return voters;
   }, []);
+
+  // Local state mutation helpers for Organizer actions (replaces onSnapshot updates)
+  const applyLocalStatusUpdate = useCallback(
+    (requestId: string, newStatus: SongRequest['status']) => {
+      const nowSec = Math.floor(Date.now() / 1000);
+      let nextActive = requestsRef.current;
+      let nextTrashed = trashedRef.current;
+
+      if (newStatus === 'deleted') {
+        const target = nextActive.find((r) => r.id === requestId);
+        if (target) {
+          nextActive = nextActive.filter((r) => r.id !== requestId);
+          const updatedItem: SongRequest = {
+            ...target,
+            status: 'deleted',
+            updatedAt: { seconds: nowSec }
+          };
+          nextTrashed = [updatedItem, ...nextTrashed.filter((t) => t.id !== requestId)];
+        }
+      } else {
+        const fromTrash = nextTrashed.find((t) => t.id === requestId);
+        if (fromTrash) {
+          nextTrashed = nextTrashed.filter((t) => t.id !== requestId);
+          const restored: SongRequest = {
+            ...fromTrash,
+            status: newStatus,
+            updatedAt: { seconds: nowSec }
+          };
+          nextActive = [restored, ...nextActive.filter((r) => r.id !== requestId)];
+        } else {
+          nextActive = nextActive.map((r) =>
+            r.id === requestId ? { ...r, status: newStatus, updatedAt: { seconds: nowSec } } : r
+          );
+        }
+      }
+
+      setRequests(nextActive);
+      setTrashedSongs(nextTrashed);
+      persistSnapshot(
+        effectiveEventId,
+        nextActive,
+        nextTrashed,
+        lastSyncMsRef.current,
+        lastSyncedAtRef.current || Date.now()
+      );
+    },
+    [effectiveEventId, persistSnapshot]
+  );
+
+  const applyLocalBulkSoftDelete = useCallback(
+    (ids: string[]) => {
+      if (ids.length === 0) return;
+      const idSet = new Set(ids);
+      const nowSec = Math.floor(Date.now() / 1000);
+      const movedToTrash = requestsRef.current
+        .filter((r) => idSet.has(r.id))
+        .map((r) => ({ ...r, status: 'deleted' as const, updatedAt: { seconds: nowSec } }));
+      const nextActive = requestsRef.current.filter((r) => !idSet.has(r.id));
+      const nextTrashed = [
+        ...movedToTrash,
+        ...trashedRef.current.filter((t) => !idSet.has(t.id))
+      ];
+
+      setRequests(nextActive);
+      setTrashedSongs(nextTrashed);
+      persistSnapshot(
+        effectiveEventId,
+        nextActive,
+        nextTrashed,
+        lastSyncMsRef.current,
+        lastSyncedAtRef.current || Date.now()
+      );
+    },
+    [effectiveEventId, persistSnapshot]
+  );
+
+  const applyLocalPurgeTrash = useCallback(
+    (purgedIds?: string[]) => {
+      const nextTrashed = purgedIds
+        ? trashedRef.current.filter((t) => !purgedIds.includes(t.id))
+        : [];
+      setTrashedSongs(nextTrashed);
+      persistSnapshot(
+        effectiveEventId,
+        requestsRef.current,
+        nextTrashed,
+        lastSyncMsRef.current,
+        lastSyncedAtRef.current || Date.now()
+      );
+    },
+    [effectiveEventId, persistSnapshot]
+  );
+
+  const applyLocalReplaceSongs = useCallback(
+    (nextActive: SongRequest[]) => {
+      setRequests(nextActive);
+      persistSnapshot(
+        effectiveEventId,
+        nextActive,
+        trashedRef.current,
+        lastSyncMsRef.current,
+        lastSyncedAtRef.current || Date.now()
+      );
+    },
+    [effectiveEventId, persistSnapshot]
+  );
 
   // Duplicate check based on currently loaded active requests
   const checkDuplicateSong = useCallback(
@@ -432,7 +582,7 @@ export function useFirebaseSongs({
     [requests, effectiveEventId]
   );
 
-  // 2. Voting with Device Fingerprint Anti-Cheat + Slim Voter Arrays + Optimistic State Update
+  // Voting with Device Fingerprint Anti-Cheat + Slim Voter Arrays + Optimistic State Update
   const upvoteSong = useCallback(
     async (requestId: string) => {
       if (!currentUser) throw new Error('Please login to vote.');
@@ -441,7 +591,6 @@ export function useFirebaseSongs({
       const targetSong = requests.find((r) => r.id === requestId);
       if (!targetSong) throw new Error('Track not found in current event backlog.');
 
-      // Anti-Multi-Account Device Check (works across slim arrays, legacy maps, and local ledger)
       const antiCheatCheck = checkDeviceAlreadyVoted(
         requestId,
         currentUser.uid,
@@ -458,7 +607,6 @@ export function useFirebaseSongs({
       const songRef = doc(db, 'songRequests', requestId);
       const voteRef = doc(db, 'songRequests', requestId, 'votes', currentUser.uid);
 
-      // Detailed voter metadata lives in /votes subcollection (not downloaded by Dancers!)
       batch.set(voteRef, {
         voterId: currentUser.uid,
         voterName: currentUser.displayName,
@@ -466,7 +614,6 @@ export function useFirebaseSongs({
         createdAt: serverTimestamp()
       });
 
-      // Keep parent songRequests document ultra-slim (~46 bytes per vote instead of ~215 bytes!)
       batch.update(songRef, {
         votesCount: increment(1),
         updatedAt: serverTimestamp(),
@@ -478,7 +625,6 @@ export function useFirebaseSongs({
         await batch.commit();
         recordDeviceVote(requestId, currentUser.uid, currentUser.displayName);
 
-        // Update local state immediately so Dancer View reflects vote with 0 extra reads
         setRequests((prev) => {
           const next = prev.map((r) => {
             if (r.id !== requestId) return r;
@@ -492,14 +638,20 @@ export function useFirebaseSongs({
               voterDevices: currentDevices.includes(deviceId) ? currentDevices : [...currentDevices, deviceId]
             };
           });
-          writeCachedSongs(effectiveEventId, next);
+          persistSnapshot(
+            effectiveEventId,
+            next,
+            trashedRef.current,
+            lastSyncMsRef.current,
+            lastSyncedAtRef.current || Date.now()
+          );
           return next;
         });
       } catch (err) {
         handleFirestoreError(err, OperationType.WRITE, `songRequests/${requestId}/vote`);
       }
     },
-    [currentUser, requests, effectiveEventId]
+    [currentUser, requests, effectiveEventId, persistSnapshot]
   );
 
   // Retract voting + Optimistic State Update
@@ -531,7 +683,6 @@ export function useFirebaseSongs({
         updatePayload.voterDevices = arrayRemove(...deviceIdsToRemove);
       }
 
-      // Clean up legacy voters map entry if present
       if (existingVoter) {
         updatePayload.voters = arrayRemove(existingVoter);
       }
@@ -542,7 +693,6 @@ export function useFirebaseSongs({
         await batch.commit();
         removeDeviceVote(requestId, currentUser.uid);
 
-        // Update local state immediately with 0 extra reads
         setRequests((prev) => {
           const next = prev.map((r) => {
             if (r.id !== requestId) return r;
@@ -555,17 +705,23 @@ export function useFirebaseSongs({
               voters: (r.voters || []).filter((v) => v.uid !== currentUser.uid)
             };
           });
-          writeCachedSongs(effectiveEventId, next);
+          persistSnapshot(
+            effectiveEventId,
+            next,
+            trashedRef.current,
+            lastSyncMsRef.current,
+            lastSyncedAtRef.current || Date.now()
+          );
           return next;
         });
       } catch (err) {
         handleFirestoreError(err, OperationType.WRITE, `songRequests/${requestId}/unvote`);
       }
     },
-    [currentUser, requests, effectiveEventId]
+    [currentUser, requests, effectiveEventId, persistSnapshot]
   );
 
-  // 3. Request Submission + Slim Voter Arrays + Optimistic State Update
+  // Request Submission + Slim Voter Arrays + Optimistic State Update
   const submitSongRequest = useCallback(
     async (
       title: string,
@@ -590,7 +746,6 @@ export function useFirebaseSongs({
         throw new Error('Both Song Title and Artist name are required!');
       }
 
-      // Auto-upvote if it exists as duplicate
       const duplicate = checkDuplicateSong(trimmedTitle, trimmedArtist);
       if (duplicate) {
         const antiCheatCheck = checkDeviceAlreadyVoted(
@@ -675,7 +830,13 @@ export function useFirebaseSongs({
         setRequests((prev) => {
           const exists = prev.some((r) => r.id === requestId);
           const next = exists ? prev : [localSong, ...prev];
-          writeCachedSongs(effectiveEventId, next);
+          persistSnapshot(
+            effectiveEventId,
+            next,
+            trashedRef.current,
+            lastSyncMsRef.current,
+            lastSyncedAtRef.current || Date.now()
+          );
           return next;
         });
 
@@ -684,7 +845,7 @@ export function useFirebaseSongs({
         handleFirestoreError(err, OperationType.CREATE, `songRequests/${requestId}`);
       }
     },
-    [currentUser, effectiveEventId, checkDuplicateSong, upvoteSong]
+    [currentUser, effectiveEventId, checkDuplicateSong, upvoteSong, persistSnapshot]
   );
 
   return {
@@ -698,6 +859,10 @@ export function useFirebaseSongs({
     refreshCooldown,
     refreshSongs,
     fetchSongVoters,
+    applyLocalStatusUpdate,
+    applyLocalBulkSoftDelete,
+    applyLocalPurgeTrash,
+    applyLocalReplaceSongs,
     upvoteSong,
     unvoteSong,
     submitSongRequest,

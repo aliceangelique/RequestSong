@@ -1,9 +1,8 @@
-import { useState, useEffect, useMemo, FormEvent, Fragment } from 'react';
+import { useState, useEffect, useMemo, useRef, FormEvent, Fragment } from 'react';
 import {
   collection,
   doc,
   setDoc,
-  onSnapshot,
   writeBatch,
   increment,
   serverTimestamp,
@@ -266,6 +265,8 @@ export default function App() {
   const [songVotersCache, setSongVotersCache] = useState<Record<string, VoterInfo[]>>({});
   const [loadingModalVoters, setLoadingModalVoters] = useState(false);
   const [loadingVoterTab, setLoadingVoterTab] = useState(false);
+  const fetchedModalVoteCountRef = useRef<Record<string, number>>({});
+  const fetchedTabVoteCountRef = useRef<Record<string, number>>({});
   const [showTrashPanel, setShowTrashPanel] = useState(false);
   const [isPurgingTrash, setIsPurgingTrash] = useState(false);
   const [antiCheatAlert, setAntiCheatAlert] = useState<{ isOpen: boolean; message: string; title?: string } | null>(null);
@@ -408,10 +409,7 @@ export default function App() {
     return organizerEmails.has(currentUser.email.toLowerCase());
   }, [currentUser]);
 
-  // Only Organizer View keeps a live onSnapshot stream; Dancers use load-once + delayed Delta Sync
-  const isRealtimeMode = isAdmin && userRole === 'organizer';
-
-  // Hook for Firebase/offline song requests and upvoting
+  // Hook for Firebase/offline song requests and upvoting (10-minute Delta Sync across all views)
   const {
     requests,
     trashedSongs,
@@ -423,6 +421,10 @@ export default function App() {
     refreshCooldown,
     refreshSongs,
     fetchSongVoters,
+    applyLocalStatusUpdate,
+    applyLocalBulkSoftDelete,
+    applyLocalPurgeTrash,
+    applyLocalReplaceSongs,
     upvoteSong,
     unvoteSong,
     submitSongRequest,
@@ -430,8 +432,7 @@ export default function App() {
   } = useFirebaseSongs({
     currentUser,
     effectiveEventId,
-    eventsReady,
-    isRealtimeMode
+    eventsReady
   });
 
   const connectionError = !!error || !!dbStatusError;
@@ -533,6 +534,35 @@ export default function App() {
         return;
       }
 
+      // Resume events & settings directly from localStorage cache if synced within the last 10 minutes
+      const SETTINGS_CACHE_TTL_MS = 10 * 60 * 1000;
+      const lastEventsSyncAt = Number(localStorage.getItem('rpd_settings_events_synced_at') || '0');
+      const cachedEventsRaw = localStorage.getItem('rpd_offline_dance_events');
+      if (cachedEventsRaw && lastEventsSyncAt > 0 && Date.now() - lastEventsSyncAt < SETTINGS_CACHE_TTL_MS) {
+        try {
+          const parsedCachedEvents = JSON.parse(cachedEventsRaw) as DanceEvent[];
+          if (Array.isArray(parsedCachedEvents) && parsedCachedEvents.length > 0) {
+            const cachedActive = localStorage.getItem('rpd_active_event_id') || 'event_1';
+            const cachedLock = localStorage.getItem('rpd_request_phase_locked') === 'true';
+            if (isCancelled) return;
+            setActiveEventId(cachedActive);
+            setIsRequestPhaseLocked(cachedLock);
+            setEvents(parsedCachedEvents);
+            setSelectedEventId((prev) => (prev && parsedCachedEvents.some((ev) => ev.id === prev) ? prev : parsedCachedEvents[0].id));
+            const upcoming = [...parsedCachedEvents].filter((ev) => !isEventPast(ev)).sort((a, b) => getEventStartMs(a) - getEventStartMs(b));
+            const initialDancerEventId = upcoming.length > 0
+              ? upcoming[0].id
+              : (parsedCachedEvents.some((e) => e.id === cachedActive) ? cachedActive : parsedCachedEvents[0].id);
+            setDancerSelectedEventId((prev) => (prev && parsedCachedEvents.some((e) => e.id === prev) ? prev : initialDancerEventId));
+            setDbStatusError(null);
+            setEventsReady(true);
+            return;
+          }
+        } catch {
+          // Fall through to network fetch if cache is malformed
+        }
+      }
+
       if (!inFlightBootstrapPromise) {
         inFlightBootstrapPromise = Promise.allSettled([
           getDoc(doc(db, 'settings', 'activeEvent')),
@@ -614,6 +644,10 @@ export default function App() {
         resolvedEvents = loadLocalFallbackEvents();
       }
 
+      if (!hadError) {
+        localStorage.setItem('rpd_settings_events_synced_at', String(Date.now()));
+      }
+
       setActiveEventId(resolvedActiveId);
       setIsRequestPhaseLocked(resolvedLock);
       setEvents(resolvedEvents);
@@ -639,61 +673,6 @@ export default function App() {
       isCancelled = true;
     };
   }, []);
-
-  // Attach real-time listeners for settings & events ONLY in Organizer View (saves reads for all dancers)
-  useEffect(() => {
-    if (!isRealtimeMode || !db || !isFirebaseConfigured) return;
-
-    const unsubSettings = onSnapshot(
-      doc(db, 'settings', 'activeEvent'),
-      (docSnap) => {
-        if (docSnap.exists()) {
-          const data = docSnap.data();
-          if (data?.activeEventId) setActiveEventId(data.activeEventId);
-          setIsRequestPhaseLocked(!!data?.isRequestPhaseLocked);
-        }
-        setDbStatusError(null);
-      },
-      (err) => {
-        logFirestoreError(err, OperationType.GET, 'settings/activeEvent');
-        setDbStatusError(err.message);
-      }
-    );
-
-    const unsubEvents = onSnapshot(
-      query(collection(db, 'danceEvents'), limit(50)),
-      (snapshot) => {
-        const list: DanceEvent[] = [];
-        snapshot.forEach((docSnap) => {
-          const data = docSnap.data();
-          list.push({
-            id: docSnap.id,
-            name: data.name || '',
-            place: data.place || '',
-            time: data.time || '',
-            createdAt: data.createdAt,
-            instagramUrl: data.instagramUrl || ''
-          });
-        });
-        if (list.length > 0) {
-          const sortedList = list.sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
-          setEvents(sortedList);
-          localStorage.setItem('rpd_offline_dance_events', JSON.stringify(sortedList));
-          setSelectedEventId((prev) => (prev && sortedList.some((ev) => ev.id === prev) ? prev : sortedList[0].id));
-        }
-        setDbStatusError(null);
-      },
-      (err) => {
-        logFirestoreError(err, OperationType.LIST, 'danceEvents');
-        setDbStatusError(err.message);
-      }
-    );
-
-    return () => {
-      unsubSettings();
-      unsubEvents();
-    };
-  }, [isRealtimeMode]);
 
   // Auth Handlers
   const triggerGoogleSignInFlow = async () => {
@@ -801,6 +780,7 @@ export default function App() {
           isRequestPhaseLocked: nextState,
           updatedAt: serverTimestamp()
         }, { merge: true });
+        localStorage.setItem('rpd_settings_events_synced_at', String(Date.now()));
       } catch (err) {
         console.warn("Failed updating request phase in Firebase.", err);
         handleFirestoreError(err, OperationType.WRITE, 'settings/activeEvent');
@@ -871,6 +851,7 @@ export default function App() {
           status: newStatus,
           updatedAt: serverTimestamp()
         });
+        applyLocalStatusUpdate(requestId, newStatus);
       } catch (err) {
         console.error("Failed syncing online moderator state.", err);
         handleFirestoreError(err, OperationType.UPDATE, `songRequests/${requestId}`);
@@ -890,6 +871,7 @@ export default function App() {
           status: 'deleted',
           updatedAt: serverTimestamp()
         });
+        applyLocalStatusUpdate(requestId, 'deleted');
         if (viewingVotersSong?.id === requestId) {
           setViewingVotersSong(null);
         }
@@ -910,6 +892,7 @@ export default function App() {
     if (isFirebaseConfigured && db) {
       setIsPurgingTrash(true);
       try {
+        const purgedIds = trashedSongs.map((item) => item.id);
         for (let i = 0; i < trashedSongs.length; i += 400) {
           const chunk = trashedSongs.slice(i, i + 400);
           const batch = writeBatch(db);
@@ -918,6 +901,7 @@ export default function App() {
           });
           await batch.commit();
         }
+        applyLocalPurgeTrash(purgedIds);
         setShowTrashPanel(false);
       } catch (err) {
         console.error("Purge trash failed.", err);
@@ -949,6 +933,7 @@ export default function App() {
           });
           await batch.commit();
         }
+        applyLocalBulkSoftDelete(idsToSoftDelete);
       } catch (err) {
         console.error("Online wipe failed.", err);
         handleFirestoreError(err, OperationType.UPDATE, `songRequests/all`);
@@ -989,6 +974,15 @@ export default function App() {
               updatedAt: serverTimestamp()
             });
           })
+        );
+
+        applyLocalBulkSoftDelete(idsToSoftDelete);
+        applyLocalReplaceSongs(
+          INITIAL_OFFLINE_SONGS.map((s) => ({
+            ...s,
+            voterUids: [],
+            voterDevices: []
+          }))
         );
       } catch (err) {
         console.error("Online seed restore failed.", err);
@@ -1101,6 +1095,7 @@ export default function App() {
       setEvents(nextEvents);
       localStorage.setItem('rpd_offline_dance_events', JSON.stringify(nextEvents));
       localStorage.setItem('rpd_active_event_id', eventId);
+      localStorage.setItem('rpd_settings_events_synced_at', String(Date.now()));
       setActiveEventId(eventId);
       setSelectedEventId(eventId);
       setDancerSelectedEventId(eventId);
@@ -1164,7 +1159,7 @@ export default function App() {
         handleFirestoreError(err, OperationType.WRITE, `danceEvents/${editingEventId}`);
         didSucceed = false;
         const errMsg = err instanceof Error ? err.message : String(err);
-        alert(`Failed to update event details on Firebase:\n${errMsg}\n\nPlease verify that you are logged in using our admin credentials.`);
+        alert(`Failed to update event details on Firebase:\n${errMsg}\n\nPlease verify that you are logged in using an authorized organizer Google account.`);
         return;
       }
     }
@@ -1186,6 +1181,7 @@ export default function App() {
       
       setEvents(updatedEvents);
       localStorage.setItem('rpd_offline_dance_events', JSON.stringify(updatedEvents));
+      localStorage.setItem('rpd_settings_events_synced_at', String(Date.now()));
       
       setEditEventSuccess(true);
       setTimeout(() => {
@@ -1197,6 +1193,9 @@ export default function App() {
 
   // Synchronize active event globally (Admins only)
   const handleToggleActiveEvent = async (targetId: string) => {
+    setActiveEventId(targetId);
+    localStorage.setItem('rpd_active_event_id', targetId);
+
     if (isFirebaseConfigured && db) {
       try {
         const docRef = doc(db, 'settings', 'activeEvent');
@@ -1204,15 +1203,11 @@ export default function App() {
           activeEventId: targetId,
           updatedAt: serverTimestamp()
         }, { merge: true });
+        localStorage.setItem('rpd_settings_events_synced_at', String(Date.now()));
       } catch (err) {
         console.warn("Failed updating active event state in Firebase, defaulting local.", err);
-        setActiveEventId(targetId);
-        localStorage.setItem('rpd_active_event_id', targetId);
         handleFirestoreError(err, OperationType.WRITE, 'settings/activeEvent');
       }
-    } else {
-      setActiveEventId(targetId);
-      localStorage.setItem('rpd_active_event_id', targetId);
     }
   };
 
@@ -1254,6 +1249,7 @@ export default function App() {
 
     setEvents(nextEvents);
     localStorage.setItem('rpd_offline_dance_events', JSON.stringify(nextEvents));
+    localStorage.setItem('rpd_settings_events_synced_at', String(Date.now()));
 
     // Synchronize deletion to Firebase if configured
     if (isFirebaseConfigured && db) {
@@ -1381,21 +1377,30 @@ export default function App() {
     return Array.from(merged.values());
   };
 
-  // Load /votes subcollection on-demand ONLY when Organizer opens Voter Modal
+  // Load /votes subcollection on-demand ONLY when Organizer opens Voter Modal (cached by vote count)
   useEffect(() => {
     if (!viewingVotersSong || !isFirebaseConfigured || !db) return;
+    const expectedVotes = viewingVotersSong.votesCount || 0;
+    if (fetchedModalVoteCountRef.current[viewingVotersSong.id] === expectedVotes) {
+      return;
+    }
+
     let cancelled = false;
     setLoadingModalVoters(true);
 
     fetchSongVoters(viewingVotersSong.id)
       .then((voters) => {
         if (cancelled) return;
-        if (voters.length > 0 || (viewingVotersSong.voterUids && viewingVotersSong.voterUids.length > 0)) {
-          setSongVotersCache((prev) => ({
-            ...prev,
-            [viewingVotersSong.id]: voters
-          }));
-        }
+        fetchedModalVoteCountRef.current[viewingVotersSong.id] = expectedVotes;
+        setSongVotersCache((prev) => ({
+          ...prev,
+          [viewingVotersSong.id]: voters
+        }));
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        fetchedModalVoteCountRef.current[viewingVotersSong.id] = expectedVotes;
+        logFirestoreError(err, OperationType.LIST, `songRequests/${viewingVotersSong.id}/votes`);
       })
       .finally(() => {
         if (!cancelled) setLoadingModalVoters(false);
@@ -1406,47 +1411,50 @@ export default function App() {
     };
   }, [viewingVotersSong?.id, viewingVotersSong?.votesCount, fetchSongVoters]);
 
-  // Load /votes subcollection on-demand ONLY when Organizer opens the "By Voter" tab
-  useEffect(() => {
-    if (!isAdmin || userRole !== 'organizer' || organizerViewMode !== 'voter') return;
-    if (!isFirebaseConfigured || !db) return;
-
-    const songsToFetch = eventSubsetRequests.filter((req) => {
-      const expectedCount = req.voterUids?.length || 0;
-      if (expectedCount === 0) return false;
-      const cached = songVotersCache[req.id];
-      return !cached || cached.length !== expectedCount;
+  // Identify songs in current event whose /votes subcollection hasn't been fetched yet for By Voter tab
+  const songsNeedingVoterFetch = useMemo(() => {
+    return eventSubsetRequests.filter((req) => {
+      const uidCount = req.voterUids?.length || 0;
+      if (uidCount === 0) return false;
+      const fetchedForCount = fetchedTabVoteCountRef.current[req.id];
+      return fetchedForCount === undefined || fetchedForCount !== uidCount;
     });
+  }, [eventSubsetRequests, songVotersCache]);
 
-    if (songsToFetch.length === 0) return;
+  // Manual load for "By Voter" tab (prevents automatic loops & large read bursts)
+  const handleLoadVoterBreakdown = async () => {
+    if (!isAdmin || !isFirebaseConfigured || !db || loadingVoterTab) return;
+    const targets = songsNeedingVoterFetch;
+    if (targets.length === 0) return;
 
-    let cancelled = false;
     setLoadingVoterTab(true);
-
-    Promise.all(
-      songsToFetch.map(async (req) => ({
-        id: req.id,
-        voters: await fetchSongVoters(req.id)
-      }))
-    )
-      .then((results) => {
-        if (cancelled) return;
-        setSongVotersCache((prev) => {
-          const next = { ...prev };
-          results.forEach(({ id, voters }) => {
-            next[id] = voters;
-          });
-          return next;
+    try {
+      const updates: Record<string, VoterInfo[]> = {};
+      for (let i = 0; i < targets.length; i += 5) {
+        const chunk = targets.slice(i, i + 5);
+        const results = await Promise.all(
+          chunk.map(async (req) => {
+            const expectedUidCount = req.voterUids?.length || 0;
+            try {
+              const voters = await fetchSongVoters(req.id);
+              fetchedTabVoteCountRef.current[req.id] = expectedUidCount;
+              return { id: req.id, voters };
+            } catch (err) {
+              fetchedTabVoteCountRef.current[req.id] = expectedUidCount;
+              logFirestoreError(err, OperationType.LIST, `songRequests/${req.id}/votes`);
+              return { id: req.id, voters: [] as VoterInfo[] };
+            }
+          })
+        );
+        results.forEach(({ id, voters }) => {
+          updates[id] = voters;
         });
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingVoterTab(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [isAdmin, userRole, organizerViewMode, eventSubsetRequests, songVotersCache, fetchSongVoters]);
+      }
+      setSongVotersCache((prev) => ({ ...prev, ...updates }));
+    } finally {
+      setLoadingVoterTab(false);
+    }
+  };
 
   // Zero-read unique voter count derived from slim voterUids + legacy voters
   const estimatedUniqueVoterCount = useMemo(() => {
@@ -1636,7 +1644,7 @@ export default function App() {
                   ? 'bg-amber-950/40 text-amber-400 border border-amber-500/20' 
                   : 'bg-green-950/20 text-green-400 border border-green-500/10'
               }`}>
-                {connectionError ? 'ระบบขัดข้องชั่วคราว' : isRealtimeMode ? 'Live Sync Active' : 'Smart Sync (45s)'}
+                {connectionError ? 'ระบบขัดข้องชั่วคราว' : 'Auto Sync (10m)'}
               </span>
             )}
           </span>
@@ -2370,33 +2378,31 @@ export default function App() {
                     <p className="text-[11px] text-slate-450 mt-0.5">
                       ร่วมโหวตเพลงที่อยากเต้นให้อยู่ใน Playlist ได้ที่นี่ เพลงที่ขอจะมารวมกันตรงนี้นะจ๊ะ
                     </p>
-                    {!isRealtimeMode && lastSyncedAt && (
+                    {lastSyncedAt && (
                       <p className="text-[10px] text-slate-500 mt-1 flex items-center gap-1">
                         <Clock className="w-3 h-3" />
-                        <span>อัปเดตล่าสุด {new Date(lastSyncedAt).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', second: '2-digit' })} • ซิงก์อัตโนมัติทุก 45 วิ</span>
+                        <span>อัปเดตล่าสุด {new Date(lastSyncedAt).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', second: '2-digit' })} • ซิงก์อัตโนมัติทุก 10 นาที</span>
                       </p>
                     )}
                   </div>
 
                   {/* Sync & Search controls */}
                   <div className="flex items-center gap-2 w-full sm:w-auto">
-                    {!isRealtimeMode && (
-                      <button
-                        type="button"
-                        onClick={refreshSongs}
-                        disabled={refreshCooldown > 0 || isRefreshing}
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-bold transition whitespace-nowrap ${
-                          refreshCooldown > 0 || isRefreshing
-                            ? 'bg-slate-950/60 border-slate-850 text-slate-500 cursor-not-allowed'
-                            : 'bg-slate-950 border-slate-800 hover:border-brand-yellow/50 text-brand-yellow hover:text-white cursor-pointer'
-                        }`}
-                        title="ดึงผลโหวตล่าสุด (มี Cooldown 10 วินาทีเพื่อลดโหลดระบบ)"
-                        id="dancer-sync-votes-btn"
-                      >
-                        <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
-                        <span>{isRefreshing ? 'กำลังซิงก์...' : refreshCooldown > 0 ? `รอ ${refreshCooldown}s` : 'อัปเดตผล'}</span>
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      onClick={refreshSongs}
+                      disabled={refreshCooldown > 0 || isRefreshing}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-bold transition whitespace-nowrap ${
+                        refreshCooldown > 0 || isRefreshing
+                          ? 'bg-slate-950/60 border-slate-850 text-slate-500 cursor-not-allowed'
+                          : 'bg-slate-950 border-slate-800 hover:border-brand-yellow/50 text-brand-yellow hover:text-white cursor-pointer'
+                      }`}
+                      title="ดึงผลโหวตล่าสุด (มี Cooldown 10 วินาทีเพื่อลดโหลดระบบ)"
+                      id="dancer-sync-votes-btn"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+                      <span>{isRefreshing ? 'กำลังซิงก์...' : refreshCooldown > 0 ? `รอ ${refreshCooldown}s` : 'อัปเดตผล'}</span>
+                    </button>
 
                     {/* Search field */}
                     <div className="relative flex-1 sm:w-48">
@@ -2975,11 +2981,31 @@ export default function App() {
                       </span>
                     </div>
                     <p className="text-[11px] text-slate-400">
-                      Total list includes <span className="text-slate-200 font-bold">{requests.length}</span> choreographic suggestions.
+                      Total list includes <span className="text-slate-200 font-bold">{requests.length}</span> choreographic suggestions
+                      {lastSyncedAt && (
+                        <span className="text-slate-500">
+                          {' '}• Synced {new Date(lastSyncedAt).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' })} (Auto 10m)
+                        </span>
+                      )}
                     </p>
                   </div>
 
                   <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 w-full md:w-auto">
+                    <button
+                      type="button"
+                      onClick={refreshSongs}
+                      disabled={refreshCooldown > 0 || isRefreshing}
+                      className={`inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-bold transition whitespace-nowrap ${
+                        refreshCooldown > 0 || isRefreshing
+                          ? 'bg-slate-950/60 border-slate-850 text-slate-500 cursor-not-allowed'
+                          : 'bg-slate-950 hover:bg-slate-800 border-slate-800 hover:border-brand-yellow/50 text-brand-yellow hover:text-white cursor-pointer'
+                      }`}
+                      title="Sync latest votes & requests now"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+                      <span>{isRefreshing ? 'Syncing...' : refreshCooldown > 0 ? `Wait ${refreshCooldown}s` : 'Sync Now'}</span>
+                    </button>
+
                     {trashedSongs.length > 0 && (
                       <button
                         type="button"
@@ -3362,16 +3388,31 @@ export default function App() {
                       })
                     )
                   ) : organizerViewMode === 'voter' ? (
-                    loadingVoterTab && groupedByVoterRequests.length === 0 ? (
-                      <div className="py-8 text-center text-slate-400 bg-slate-950/40 rounded-xl border border-slate-800 text-xs">
-                        Loading voter breakdown...
-                      </div>
-                    ) : groupedByVoterRequests.length === 0 ? (
-                      <div className="py-8 text-center text-slate-500 bg-slate-950/40 rounded-xl border border-slate-800">
-                        No tracks match current inquiry parameters or no votes have been cast.
-                      </div>
-                    ) : (
-                      groupedByVoterRequests.map((group) => {
+                    <div className="space-y-3">
+                      {songsNeedingVoterFetch.length > 0 && (
+                        <div className="bg-slate-950/70 border border-brand-yellow/30 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <p className="text-[11px] text-slate-300">
+                            พบข้อมูลผู้โหวตที่ยังไม่ได้โหลด <strong className="text-brand-yellow">{songsNeedingVoterFetch.length}</strong> เพลง (กดโหลดเฉพาะเมื่อต้องการตรวจสอบเพื่อประหยัดโควต้า)
+                          </p>
+                          <button
+                            type="button"
+                            onClick={handleLoadVoterBreakdown}
+                            disabled={loadingVoterTab}
+                            className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-brand-yellow text-slate-950 font-black text-[10px] uppercase cursor-pointer disabled:opacity-50"
+                          >
+                            <RefreshCw className={`w-3 h-3 ${loadingVoterTab ? 'animate-spin' : ''}`} />
+                            <span>{loadingVoterTab ? 'กำลังโหลด...' : 'โหลดรายชื่อผู้โหวต'}</span>
+                          </button>
+                        </div>
+                      )}
+                      {groupedByVoterRequests.length === 0 ? (
+                        <div className="py-8 text-center text-slate-500 bg-slate-950/40 rounded-xl border border-slate-800">
+                          {songsNeedingVoterFetch.length > 0
+                            ? 'กดปุ่ม "โหลดรายชื่อผู้โหวต" ด้านบนเพื่อดูรายชื่อผู้โหวตทั้งหมด'
+                            : 'No tracks match current inquiry parameters or no votes have been cast.'}
+                        </div>
+                      ) : (
+                        groupedByVoterRequests.map((group) => {
                         const isExpanded = !!expandedGroups[`voter-${group.voterId}`];
                         return (
                           <div key={group.voterId} className="bg-slate-950/40 rounded-xl border border-slate-800 overflow-hidden">
@@ -3551,7 +3592,8 @@ export default function App() {
                           </div>
                         );
                       })
-                    )
+                      )}
+                    </div>
                   ) : organizerViewMode === 'grouped' ? (
                     groupedByRequesterRequests.length === 0 ? (
                       <div className="py-8 text-center text-slate-500 bg-slate-950/40 rounded-xl border border-slate-800">
@@ -4116,20 +4158,37 @@ export default function App() {
                           })
                         )
                       ) : organizerViewMode === 'voter' ? (
-                        loadingVoterTab && groupedByVoterRequests.length === 0 ? (
-                          <tr>
-                            <td colSpan={7} className="py-6 text-center text-slate-400">
-                              Loading voter breakdown...
-                            </td>
-                          </tr>
-                        ) : groupedByVoterRequests.length === 0 ? (
-                          <tr>
-                            <td colSpan={7} className="py-6 text-center text-slate-500">
-                              No tracks match current inquiry parameters or no votes have been cast.
-                            </td>
-                          </tr>
-                        ) : (
-                          groupedByVoterRequests.map((group) => {
+                        <>
+                          {songsNeedingVoterFetch.length > 0 && (
+                            <tr>
+                              <td colSpan={7} className="p-3">
+                                <div className="bg-slate-950/70 border border-brand-yellow/30 rounded-xl p-3 flex items-center justify-between gap-3">
+                                  <p className="text-[11px] text-slate-300">
+                                    พบข้อมูลผู้โหวตที่ยังไม่ได้โหลด <strong className="text-brand-yellow">{songsNeedingVoterFetch.length}</strong> เพลง (กดโหลดเฉพาะเมื่อต้องการตรวจสอบเพื่อประหยัดโควต้า)
+                                  </p>
+                                  <button
+                                    type="button"
+                                    onClick={handleLoadVoterBreakdown}
+                                    disabled={loadingVoterTab}
+                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-brand-yellow text-slate-950 font-black text-[10px] uppercase cursor-pointer disabled:opacity-50"
+                                  >
+                                    <RefreshCw className={`w-3 h-3 ${loadingVoterTab ? 'animate-spin' : ''}`} />
+                                    <span>{loadingVoterTab ? 'กำลังโหลด...' : 'โหลดรายชื่อผู้โหวต'}</span>
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                          {groupedByVoterRequests.length === 0 ? (
+                            <tr>
+                              <td colSpan={7} className="py-6 text-center text-slate-500">
+                                {songsNeedingVoterFetch.length > 0
+                                  ? 'กดปุ่ม "โหลดรายชื่อผู้โหวต" ด้านบนเพื่อดูรายชื่อผู้โหวตทั้งหมด'
+                                  : 'No tracks match current inquiry parameters or no votes have been cast.'}
+                              </td>
+                            </tr>
+                          ) : (
+                            groupedByVoterRequests.map((group) => {
                             const isExpanded = !!expandedGroups[`voter-${group.voterId}`];
                             return (
                               <Fragment key={group.voterId}>
@@ -4328,7 +4387,8 @@ export default function App() {
                               </Fragment>
                             );
                           })
-                        )
+                        )}
+                        </>
                       ) : organizerViewMode === 'grouped' ? (
                         groupedByRequesterRequests.length === 0 ? (
                           <tr>
